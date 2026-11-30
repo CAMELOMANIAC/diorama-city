@@ -2,9 +2,12 @@ import * as THREE from 'three';
 import { RoadGraph, RoadSegment } from './RoadGraph';
 import { DistrictDraftResult, SharedRoadEdge } from '../tools/ZoneDrawer';
 import {
-  buildDistrictPatternRoads,
+  buildDistrictPlanPreview,
+  commitDistrictRoadPlan,
   DistrictRoadBuildResult,
-  RoadPattern,
+  DistrictRoadOptions,
+  DistrictRoadPlan,
+  planDistrictRoads,
 } from './DistrictRoadGenerator';
 
 interface VehicleAgent {
@@ -20,7 +23,7 @@ interface VehicleAgent {
 export interface DistrictFootprint {
   id: string;
   draft: DistrictDraftResult;
-  pattern: RoadPattern;
+  options: DistrictRoadOptions;
   boundary: THREE.Vector2[];
   sharedRoadEdges: SharedRoadEdge[];
   buildResult: DistrictRoadBuildResult;
@@ -42,6 +45,11 @@ export class DioramaWorld {
   private readonly districts: DistrictFootprint[] = [];
   private readonly vehicles: VehicleAgent[] = [];
   private nextDistrictNum = 1;
+
+  // Live staging preview state (before user confirms pattern & density)
+  private pendingDraft: DistrictDraftResult | null = null;
+  private pendingPlan: DistrictRoadPlan | null = null;
+  private pendingPreviewGroup: THREE.Group | null = null;
 
   // Reusable scratch vectors
   private readonly tmpPos = new THREE.Vector3();
@@ -172,17 +180,82 @@ export class DioramaWorld {
   }
 
   /**
-   * Step 2-3: Stores the snapped district footprint, generates block-proportional internal roads
-   * branching from T-junctions according to `pattern`, adds perimeter/roundabout voxel trees,
-   * and spawns miniature traffic.
+   * Starts or updates a live 3D preview of the drawn district before committing to RoadGraph.
    */
-  public addDistrictFootprint(
+  public setPendingDistrict(
     draft: DistrictDraftResult,
-    pattern: RoadPattern,
+    options: DistrictRoadOptions,
+  ): DistrictRoadPlan {
+    this.pendingDraft = {
+      boundary: draft.boundary.map((p) => p.clone()),
+      sharedRoadEdges: draft.sharedRoadEdges.map((e) => ({
+        ...e,
+        points: e.points.map((p) => p.clone()),
+      })),
+    };
+    return this.rebuildPendingPreview(options)!;
+  }
+
+  public updatePendingOptions(options: DistrictRoadOptions): DistrictRoadPlan | null {
+    if (!this.pendingDraft) return null;
+    return this.rebuildPendingPreview(options);
+  }
+
+  public hasPendingDistrict(): boolean {
+    return this.pendingDraft !== null;
+  }
+
+  public cancelPendingDistrict(): void {
+    this.clearPendingPreviewMesh();
+    this.pendingDraft = null;
+    this.pendingPlan = null;
+  }
+
+  public confirmPendingDistrict(): DistrictFootprint | null {
+    if (!this.pendingDraft || !this.pendingPlan) return null;
+    const draft = this.pendingDraft;
+    const plan = this.pendingPlan;
+    this.cancelPendingDistrict();
+    return this.commitPlannedDistrict(draft, plan);
+  }
+
+  private rebuildPendingPreview(options: DistrictRoadOptions): DistrictRoadPlan | null {
+    if (!this.pendingDraft) return null;
+    this.clearPendingPreviewMesh();
+
+    const plan = planDistrictRoads(
+      this.pendingDraft.boundary,
+      this.pendingDraft.sharedRoadEdges,
+      options,
+      this.roadGraph,
+    );
+    this.pendingPlan = plan;
+    this.pendingPreviewGroup = buildDistrictPlanPreview(
+      this.pendingDraft.boundary,
+      plan,
+      this.roadGraph,
+    );
+    this.root.add(this.pendingPreviewGroup);
+    return plan;
+  }
+
+  private clearPendingPreviewMesh(): void {
+    if (!this.pendingPreviewGroup) return;
+    this.pendingPreviewGroup.traverse((obj) => {
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.Line) {
+        obj.geometry.dispose();
+      }
+    });
+    this.root.remove(this.pendingPreviewGroup);
+    this.pendingPreviewGroup = null;
+  }
+
+  private commitPlannedDistrict(
+    draft: DistrictDraftResult,
+    plan: DistrictRoadPlan,
   ): DistrictFootprint {
     const id = `district-${this.nextDistrictNum++}`;
     const visualGroup = new THREE.Group();
-
     const { boundary, sharedRoadEdges } = draft;
 
     // 1. Raised architectural diorama zone pad
@@ -218,14 +291,8 @@ export class DioramaWorld {
     );
     visualGroup.add(borderLine);
 
-    // 3. Generate T-junctions + selected internal road pattern
-    const buildResult = buildDistrictPatternRoads(
-      id,
-      boundary,
-      sharedRoadEdges,
-      pattern,
-      this.roadGraph,
-    );
+    // 3. Commit planned T-junctions & thin internal roads to RoadGraph
+    const buildResult = commitDistrictRoadPlan(id, plan, this.roadGraph);
 
     // 4. Populate instanced voxel trees on district margins & roundabout islands
     if (buildResult.treeSpots.length > 0) {
@@ -245,14 +312,8 @@ export class DioramaWorld {
 
     const record: DistrictFootprint = {
       id,
-      draft: {
-        boundary: boundary.map((p) => p.clone()),
-        sharedRoadEdges: sharedRoadEdges.map((e) => ({
-          ...e,
-          points: e.points.map((p) => p.clone()),
-        })),
-      },
-      pattern,
+      draft,
+      options: { ...plan.options },
       boundary: boundary.map((p) => p.clone()),
       sharedRoadEdges,
       buildResult,
@@ -262,15 +323,18 @@ export class DioramaWorld {
     return record;
   }
 
-  /**
-   * Immediately regenerates the most recently drawn district with a different road pattern.
-   */
-  public restyleLastDistrict(pattern: RoadPattern): DistrictFootprint | null {
+  public restyleLastDistrict(options: DistrictRoadOptions): DistrictFootprint | null {
     const last = this.districts.pop();
     if (!last) return null;
     const savedDraft = last.draft;
     this.disposeDistrictVisuals(last);
-    return this.addDistrictFootprint(savedDraft, pattern);
+    const plan = planDistrictRoads(
+      savedDraft.boundary,
+      savedDraft.sharedRoadEdges,
+      options,
+      this.roadGraph,
+    );
+    return this.commitPlannedDistrict(savedDraft, plan);
   }
 
   public getDistrictPolygons(): THREE.Vector2[][] {

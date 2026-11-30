@@ -1,7 +1,7 @@
 import { RenderStats } from '../engine/SceneManager';
 import { TimePreset } from '../engine/TimeOfDay';
 import { DrawToolMode } from '../tools/ZoneDrawer';
-import { RoadPattern } from '../world/DistrictRoadGenerator';
+import { RoadDensity, RoadPattern } from '../world/DistrictRoadGenerator';
 
 export interface HudCallbacks {
   onTimeChange: (preset: TimePreset) => void;
@@ -10,7 +10,9 @@ export interface HudCallbacks {
   onWallpaperModeToggle: (enabled: boolean) => void;
   onToolModeChange: (mode: DrawToolMode) => void;
   onPatternChange: (pattern: RoadPattern) => void;
-  onRestyleLast: () => void;
+  onDensityChange: (density: RoadDensity) => void;
+  onConfirmPreview: () => void;
+  onCancelPreview: () => void;
   onUndo: () => void;
   onClear: () => void;
 }
@@ -18,12 +20,14 @@ export interface HudCallbacks {
 export class HudOverlay {
   private readonly bottomPanel: HTMLDivElement;
   private readonly builderPanel: HTMLDivElement;
+  private readonly previewPanel: HTMLDivElement;
   private readonly hintPill: HTMLDivElement;
   private readonly statsEl: HTMLDivElement;
   private readonly restoreBtn: HTMLButtonElement;
   private readonly toolButtons = new Map<DrawToolMode, HTMLButtonElement>();
 
   private wallpaperMode = false;
+  private previewVisible = false;
   private tiltShiftEnabled = true;
 
   constructor(root: HTMLElement, callbacks: HudCallbacks) {
@@ -32,7 +36,7 @@ export class HudOverlay {
     this.statsEl.innerHTML = '<span>FPS: --</span><span>Draws: --</span>';
     root.appendChild(this.statsEl);
 
-    // Top-center Step 2-3 Builder bar
+    // 1. Top-center Tool Bar
     this.builderPanel = document.createElement('div');
     this.builderPanel.className = 'hud-panel hud-top';
 
@@ -49,12 +53,27 @@ export class HudOverlay {
       toolGroup.appendChild(btn);
     }
 
-    const patternGroup = this.createGroup('PATTERN');
+    const actionGroup = this.createGroup('');
+    const undoBtn = this.createButton('Undo', false, () => callbacks.onUndo());
+    const clearBtn = this.createButton('Clear', false, () => callbacks.onClear());
+    actionGroup.appendChild(undoBtn);
+    actionGroup.appendChild(clearBtn);
+
+    this.builderPanel.appendChild(toolGroup);
+    this.builderPanel.appendChild(this.createDivider());
+    this.builderPanel.appendChild(actionGroup);
+    root.appendChild(this.builderPanel);
+
+    // 2. Live Preview Options & Confirm Bar (appears right after closing a zone polygon)
+    this.previewPanel = document.createElement('div');
+    this.previewPanel.className = 'hud-panel hud-preview hidden';
+
+    const patternGroup = this.createGroup('내부 도로');
     const patternOpts: { id: RoadPattern; label: string }[] = [
-      { id: 'grid', label: 'Grid' },
-      { id: 'organic', label: 'Organic' },
-      { id: 'culdesac', label: 'Cul-de-sac' },
-      { id: 'radial', label: 'Radial' },
+      { id: 'grid', label: '직교' },
+      { id: 'organic', label: '곡선' },
+      { id: 'culdesac', label: '골목' },
+      { id: 'radial', label: '로터리' },
     ];
     const patternButtons: HTMLButtonElement[] = [];
     for (const opt of patternOpts) {
@@ -67,27 +86,43 @@ export class HudOverlay {
       patternGroup.appendChild(btn);
     }
 
-    const actionGroup = this.createGroup('');
-    const restyleBtn = this.createButton('Apply Last', false, () => callbacks.onRestyleLast());
-    const undoBtn = this.createButton('Undo', false, () => callbacks.onUndo());
-    const clearBtn = this.createButton('Clear', false, () => callbacks.onClear());
-    actionGroup.appendChild(restyleBtn);
-    actionGroup.appendChild(undoBtn);
-    actionGroup.appendChild(clearBtn);
+    const densityGroup = this.createGroup('간격');
+    const densityOpts: { id: RoadDensity; label: string }[] = [
+      { id: 'sparse', label: '넓게' },
+      { id: 'normal', label: '보통' },
+      { id: 'dense', label: '촘촘' },
+    ];
+    const densityButtons: HTMLButtonElement[] = [];
+    for (const opt of densityOpts) {
+      const btn = this.createButton(opt.label, opt.id === 'normal', () => {
+        densityButtons.forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        callbacks.onDensityChange(opt.id);
+      });
+      densityButtons.push(btn);
+      densityGroup.appendChild(btn);
+    }
 
-    this.builderPanel.appendChild(toolGroup);
-    this.builderPanel.appendChild(this.createDivider());
-    this.builderPanel.appendChild(patternGroup);
-    this.builderPanel.appendChild(this.createDivider());
-    this.builderPanel.appendChild(actionGroup);
-    root.appendChild(this.builderPanel);
+    const confirmGroup = this.createGroup('');
+    const confirmBtn = this.createButton('확정 (Enter)', false, () => callbacks.onConfirmPreview());
+    confirmBtn.classList.add('hud-btn-confirm');
+    const cancelBtn = this.createButton('취소 (Esc)', false, () => callbacks.onCancelPreview());
+    confirmGroup.appendChild(confirmBtn);
+    confirmGroup.appendChild(cancelBtn);
 
-    // Hint pill
+    this.previewPanel.appendChild(patternGroup);
+    this.previewPanel.appendChild(this.createDivider());
+    this.previewPanel.appendChild(densityGroup);
+    this.previewPanel.appendChild(this.createDivider());
+    this.previewPanel.appendChild(confirmGroup);
+    root.appendChild(this.previewPanel);
+
+    // 3. Hint pill
     this.hintPill = document.createElement('div');
     this.hintPill.className = 'hud-hint hidden';
     root.appendChild(this.hintPill);
 
-    // Bottom-center Atmosphere & Wallpaper bar
+    // 4. Bottom-center Atmosphere & Wallpaper bar
     this.bottomPanel = document.createElement('div');
     this.bottomPanel.className = 'hud-panel hud-bottom';
 
@@ -149,6 +184,17 @@ export class HudOverlay {
 
     window.addEventListener('keydown', (e) => {
       const k = e.key.toLowerCase();
+      if (this.previewVisible) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          callbacks.onConfirmPreview();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          callbacks.onCancelPreview();
+        }
+        return;
+      }
+
       if (k === 'h') {
         this.toggleWallpaperMode(callbacks.onWallpaperModeToggle);
       } else if (!this.wallpaperMode) {
@@ -160,6 +206,12 @@ export class HudOverlay {
         }
       }
     });
+  }
+
+  public setPreviewBarVisible(visible: boolean): void {
+    this.previewVisible = visible;
+    this.previewPanel.classList.toggle('hidden', !visible || this.wallpaperMode);
+    this.hintPill.classList.toggle('with-preview', visible);
   }
 
   private selectTool(mode: DrawToolMode, cb: (m: DrawToolMode) => void): void {
@@ -185,6 +237,7 @@ export class HudOverlay {
     this.wallpaperMode = !this.wallpaperMode;
     this.bottomPanel.classList.toggle('hidden', this.wallpaperMode);
     this.builderPanel.classList.toggle('hidden', this.wallpaperMode);
+    this.previewPanel.classList.toggle('hidden', this.wallpaperMode || !this.previewVisible);
     this.statsEl.classList.toggle('hidden', this.wallpaperMode);
     if (this.wallpaperMode) this.hintPill.classList.add('hidden');
     this.restoreBtn.classList.toggle('visible', this.wallpaperMode);

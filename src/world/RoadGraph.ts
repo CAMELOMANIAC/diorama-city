@@ -48,6 +48,7 @@ export class RoadGraph {
 
   private readonly asphaltMat: THREE.MeshStandardMaterial;
   private readonly solidAsphaltMat: THREE.MeshStandardMaterial;
+  private readonly thinAsphaltMat: THREE.MeshStandardMaterial;
   private readonly sidewalkMat: THREE.MeshStandardMaterial;
   private readonly grassMat: THREE.MeshStandardMaterial;
   private readonly dashRingMat: THREE.MeshStandardMaterial;
@@ -70,6 +71,14 @@ export class RoadGraph {
       color: 0x53565f,
       roughness: 0.92,
       metalness: 0.02,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    this.thinAsphaltMat = new THREE.MeshStandardMaterial({
+      color: 0x626670,
+      roughness: 0.93,
+      metalness: 0.01,
       polygonOffset: true,
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1,
@@ -120,6 +129,7 @@ export class RoadGraph {
       dashRepeat?: number;
       capStart?: boolean;
       capEnd?: boolean;
+      noDash?: boolean;
     },
   ): RoadSegment | null {
     const closed = options.closed ?? false;
@@ -129,6 +139,7 @@ export class RoadGraph {
     const dashRepeat = options.dashRepeat ?? 2.4;
     const capStart = options.capStart ?? true;
     const capEnd = options.capEnd ?? true;
+    const noDash = options.noDash ?? false;
 
     const clean = this.sanitizePoints(points, closed);
     if (closed && clean.length < 3) return null;
@@ -151,6 +162,9 @@ export class RoadGraph {
     const sidewalkY = 0.06 + microY * 0.5;
     const asphaltY = 0.095 + microY;
 
+    const roadMat = noDash ? this.thinAsphaltMat : this.asphaltMat;
+    const capRoadMat = noDash ? this.thinAsphaltMat : this.solidAsphaltMat;
+
     const sidewalkMesh = this.buildRibbonMesh(
       curve,
       totalHalfWidth * 2,
@@ -164,7 +178,7 @@ export class RoadGraph {
       width,
       asphaltY,
       divisions,
-      this.asphaltMat,
+      roadMat,
       dashRepeat,
     );
 
@@ -183,7 +197,7 @@ export class RoadGraph {
 
         const roadCapGeo = new THREE.CircleGeometry(width * 0.5, 18);
         roadCapGeo.rotateX(-Math.PI / 2);
-        const roadCap = new THREE.Mesh(roadCapGeo, this.solidAsphaltMat);
+        const roadCap = new THREE.Mesh(roadCapGeo, capRoadMat);
         roadCap.position.set(endPt.x, asphaltY - 0.001, endPt.z);
         roadCap.receiveShadow = true;
 
@@ -701,6 +715,28 @@ export class RoadGraph {
         this.roundabouts.splice(i, 1);
       }
     }
+  }
+
+  /**
+   * Builds a lightweight flat ribbon mesh for live road previewing (without mutating RoadGraph).
+   */
+  public createPreviewRibbon(
+    points: THREE.Vector3[],
+    width: number,
+    y: number,
+    material: THREE.Material,
+  ): THREE.Mesh | null {
+    const clean = this.sanitizePoints(points, false, 0.45);
+    if (clean.length < 2) return null;
+    const ctrlPts =
+      clean.length === 2
+        ? [clean[0].clone(), clean[0].clone().lerp(clean[1], 0.5), clean[1].clone()]
+        : clean;
+    const curve = new THREE.CatmullRomCurve3(ctrlPts, false, 'centripetal', 0.5);
+    const totalLen = curve.getLength();
+    if (totalLen < 0.6) return null;
+    const divisions = Math.max(10, Math.min(80, Math.ceil(totalLen * 2.2)));
+    return this.buildRibbonMesh(curve, width, y, divisions, material, 2.4);
   }
 
   private buildRibbonMesh(

@@ -37,6 +37,7 @@ export class ZoneDrawer {
   public readonly previewRoot = new THREE.Group();
 
   private mode: DrawToolMode = 'camera';
+  private paused = false;
   private readonly camera: THREE.Camera;
   private readonly domElement: HTMLElement;
   private readonly roadGraph: RoadGraph;
@@ -155,6 +156,18 @@ export class ZoneDrawer {
       this.cursorTangentBar.visible = false;
       this.closeRing.visible = false;
       this.callbacks.onStatusHint?.('');
+    }
+  }
+
+  public setPaused(paused: boolean): void {
+    this.paused = paused;
+    if (paused) {
+      this.cursorRing.visible = false;
+      this.cursorTangentBar.visible = false;
+      this.closeRing.visible = false;
+      this.domElement.style.cursor = 'grab';
+    } else if (this.mode === 'polygon') {
+      this.domElement.style.cursor = 'crosshair';
     }
   }
 
@@ -326,7 +339,7 @@ export class ZoneDrawer {
   }
 
   private onPointerMove = (e: PointerEvent): void => {
-    if (this.mode !== 'polygon') return;
+    if (this.mode !== 'polygon' || this.paused) return;
     const rawPt = this.raycastGround(e.clientX, e.clientY);
     if (!rawPt) return;
 
@@ -400,7 +413,7 @@ export class ZoneDrawer {
   };
 
   private onPointerDown = (e: PointerEvent): void => {
-    if (this.mode !== 'polygon' || e.button !== 0) return;
+    if (this.mode !== 'polygon' || this.paused || e.button !== 0) return;
     const rawPt = this.raycastGround(e.clientX, e.clientY);
     if (!rawPt) return;
 
@@ -429,13 +442,13 @@ export class ZoneDrawer {
   };
 
   private onDoubleClick = (): void => {
-    if (this.mode === 'polygon' && this.vertices.length >= 3) {
+    if (this.mode === 'polygon' && !this.paused && this.vertices.length >= 3) {
       this.tryFinalize();
     }
   };
 
   private onKeyDown = (e: KeyboardEvent): void => {
-    if (this.mode !== 'polygon') return;
+    if (this.mode !== 'polygon' || this.paused) return;
     if (e.key === 'Escape') {
       this.cancelDraft();
       this.callbacks.onStatusHint?.('구역 그리기가 취소되었습니다', 'normal');

@@ -91,20 +91,37 @@ body,
   top: 14px;
 }
 
+.hud-preview {
+  top: 62px;
+  border-color: rgba(37, 116, 217, 0.28);
+  box-shadow: 0 10px 30px rgba(25, 58, 108, 0.14);
+}
+
 .hud-bottom {
   bottom: 18px;
 }
 
-.hud-top.hidden {
+.hud-top.hidden,
+.hud-preview.hidden {
   opacity: 0;
   pointer-events: none;
-  transform: translateX(-50%) translateY(-16px);
+  transform: translateX(-50%) translateY(-12px);
 }
 
 .hud-bottom.hidden {
   opacity: 0;
   pointer-events: none;
   transform: translateX(-50%) translateY(16px);
+}
+
+.hud-btn-confirm {
+  background: #24a168;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.hud-btn-confirm:hover {
+  background: #1e8b59;
 }
 
 .hud-hint {
@@ -119,7 +136,11 @@ body,
   color: #faf8f4;
   font-size: 11px;
   pointer-events: none;
-  transition: opacity 0.2s ease, background 0.2s ease;
+  transition: opacity 0.2s ease, background 0.2s ease, top 0.2s ease;
+}
+
+.hud-hint.with-preview {
+  top: 110px;
 }
 
 .hud-hint.hint-snap {

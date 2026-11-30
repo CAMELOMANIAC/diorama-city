@@ -1,7 +1,7 @@
 import './style.css';
 import { SceneManager } from './engine/SceneManager';
-import { DioramaWorld, DistrictFootprint } from './world/DioramaScene';
-import { RoadPattern } from './world/DistrictRoadGenerator';
+import { DioramaWorld } from './world/DioramaScene';
+import { DistrictRoadOptions, DistrictRoadPlan } from './world/DistrictRoadGenerator';
 import { ZoneDrawer } from './tools/ZoneDrawer';
 import { HudOverlay } from './ui/HudOverlay';
 
@@ -19,25 +19,41 @@ const world = new DioramaWorld();
 sceneManager.scene.add(world.root);
 sceneManager.timeOfDay.bindEmissiveMaterials(world.windowMaterial, world.headlightMaterial);
 
-let activePattern: RoadPattern = 'grid';
+const activeOptions: DistrictRoadOptions = {
+  pattern: 'grid',
+  density: 'normal',
+};
 
-const reportDistrictStatus = (record: DistrictFootprint): void => {
-  const { buildResult, pattern } = record;
-  if (buildResult.fallbackNote) {
-    hud.setHint(buildResult.fallbackNote, 'normal');
-  } else {
-    hud.setHint(
-      `${pattern.toUpperCase()} 패턴 적용 · T자 진입로 ${buildResult.junctionCount}개 / 내부 도로 ${buildResult.segments.length}개 생성`,
-      'snap',
-    );
+const showPlanHint = (plan: DistrictRoadPlan): void => {
+  if (plan.fallbackNote) {
+    hud.setHint(`${plan.fallbackNote} · 옵션을 바꾸거나 Enter로 확정하세요`, 'normal');
+    return;
   }
+  const thinCount = plan.roads.filter((r) => r.kind === 'thin').length;
+  hud.setHint(
+    `미리보기: T자 진입로 ${plan.tJunctions.length}개(파랑) · 얇은 내부 도로 ${thinCount}개(초록) · 옵션 선택 후 확정`,
+    'snap',
+  );
+};
+
+const enterPreviewMode = (): void => {
+  zoneDrawer.setPaused(true);
+  sceneManager.setLeftDragOrbit(true);
+  hud.setPreviewBarVisible(true);
+};
+
+const exitPreviewMode = (): void => {
+  hud.setPreviewBarVisible(false);
+  zoneDrawer.setPaused(false);
+  sceneManager.setLeftDragOrbit(false);
 };
 
 const zoneDrawer = new ZoneDrawer(sceneManager.camera, canvas, world.roadGraph, {
   getExistingDistrictPolygons: () => world.getDistrictPolygons(),
   onZoneComplete: (result) => {
-    const record = world.addDistrictFootprint(result, activePattern);
-    reportDistrictStatus(record);
+    const plan = world.setPendingDistrict(result, activeOptions);
+    enterPreviewMode();
+    showPlanHint(plan);
   },
   onStatusHint: (hint, tone) => {
     hud.setHint(hint, tone);
@@ -53,30 +69,60 @@ const hud = new HudOverlay(hudRoot, {
   },
   onWallpaperModeToggle: (enabled) => {
     if (enabled) {
+      if (world.hasPendingDistrict()) {
+        world.cancelPendingDistrict();
+        hud.setPreviewBarVisible(false);
+      }
       zoneDrawer.setMode('camera');
       sceneManager.setLeftDragOrbit(true);
     }
     sceneManager.setWallpaperSway(enabled);
   },
   onToolModeChange: (mode) => {
+    if (world.hasPendingDistrict()) {
+      world.cancelPendingDistrict();
+      hud.setPreviewBarVisible(false);
+    }
+    zoneDrawer.setPaused(false);
     zoneDrawer.setMode(mode);
     sceneManager.setLeftDragOrbit(mode === 'camera');
   },
   onPatternChange: (pattern) => {
-    activePattern = pattern;
+    activeOptions.pattern = pattern;
+    const plan = world.updatePendingOptions(activeOptions);
+    if (plan) showPlanHint(plan);
   },
-  onRestyleLast: () => {
-    const updated = world.restyleLastDistrict(activePattern);
-    if (updated) {
-      reportDistrictStatus(updated);
-    } else {
-      hud.setHint('먼저 구역을 하나 그린 뒤 패턴을 교체해 보세요', 'normal');
+  onDensityChange: (density) => {
+    activeOptions.density = density;
+    const plan = world.updatePendingOptions(activeOptions);
+    if (plan) showPlanHint(plan);
+  },
+  onConfirmPreview: () => {
+    const record = world.confirmPendingDistrict();
+    exitPreviewMode();
+    if (record) {
+      hud.setHint(
+        `구역 확정 완료! T자 진입로 ${record.buildResult.junctionCount}개 · 얇은 내부 도로 ${record.buildResult.thinRoadCount}개 생성`,
+        'snap',
+      );
     }
   },
+  onCancelPreview: () => {
+    world.cancelPendingDistrict();
+    exitPreviewMode();
+    hud.setHint('구역 미리보기가 취소되었습니다 · 새 구역을 그려보세요', 'normal');
+  },
   onUndo: () => {
+    if (world.hasPendingDistrict()) {
+      world.cancelPendingDistrict();
+      exitPreviewMode();
+      return;
+    }
     world.undoLastDistrict();
   },
   onClear: () => {
+    world.cancelPendingDistrict();
+    exitPreviewMode();
     world.clearAllDistricts();
   },
 });
