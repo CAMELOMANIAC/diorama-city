@@ -1,0 +1,227 @@
+:root {
+  --hud-bg: rgba(250, 248, 244, 0.78);
+  --hud-border: rgba(45, 42, 38, 0.12);
+  --hud-text: #2c2a26;
+  --hud-muted: #6f6a60;
+  --hud-accent: #d97736;
+  --hud-active-bg: #2c2a26;
+  --hud-active-text: #faf8f4;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  user-select: none;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #ebe6de;
+  font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+#scene-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+}
+
+#scene-canvas:active {
+  cursor: grabbing;
+}
+
+/* Lightweight 2D Tilt-Shift miniature blur bands */
+.tilt-shift-band {
+  position: fixed;
+  left: 0;
+  width: 100%;
+  height: 16vh;
+  pointer-events: none;
+  z-index: 5;
+  backdrop-filter: blur(2.6px);
+  -webkit-backdrop-filter: blur(2.6px);
+  transition: opacity 0.35s ease;
+}
+
+#tilt-shift-top {
+  top: 0;
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0) 100%);
+  -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0) 100%);
+}
+
+#tilt-shift-bottom {
+  bottom: 0;
+  mask-image: linear-gradient(to top, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0) 100%);
+  -webkit-mask-image: linear-gradient(to top, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0) 100%);
+}
+
+.tilt-shift-disabled .tilt-shift-band {
+  opacity: 0;
+}
+
+/* Minimal Floating HUD */
+.hud-panel {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--hud-bg);
+  border: 1px solid var(--hud-border);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 8px 28px rgba(30, 26, 20, 0.12);
+  color: var(--hud-text);
+  font-size: 12px;
+  white-space: nowrap;
+  transition: opacity 0.25s ease, transform 0.25s ease;
+}
+
+.hud-top {
+  top: 14px;
+}
+
+.hud-bottom {
+  bottom: 18px;
+}
+
+.hud-top.hidden {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-50%) translateY(-16px);
+}
+
+.hud-bottom.hidden {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-50%) translateY(16px);
+}
+
+.hud-hint {
+  position: fixed;
+  top: 60px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 19;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(44, 42, 38, 0.8);
+  color: #faf8f4;
+  font-size: 11px;
+  pointer-events: none;
+  transition: opacity 0.2s ease, background 0.2s ease;
+}
+
+.hud-hint.hint-snap {
+  background: rgba(37, 116, 217, 0.9);
+}
+
+.hud-hint.hint-error {
+  background: rgba(214, 62, 62, 0.92);
+}
+
+.hud-hint.hidden {
+  opacity: 0;
+}
+
+.hud-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hud-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--hud-border);
+}
+
+.hud-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--hud-muted);
+  margin-right: 4px;
+  letter-spacing: 0.02em;
+}
+
+.hud-btn {
+  border: none;
+  background: transparent;
+  color: var(--hud-text);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.hud-btn:hover {
+  background: rgba(44, 42, 38, 0.08);
+}
+
+.hud-btn.active {
+  background: var(--hud-active-bg);
+  color: var(--hud-active-text);
+}
+
+.hud-stats {
+  position: fixed;
+  top: 14px;
+  right: 16px;
+  z-index: 20;
+  padding: 6px 11px;
+  border-radius: 10px;
+  background: var(--hud-bg);
+  border: 1px solid var(--hud-border);
+  backdrop-filter: blur(10px);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--hud-muted);
+  display: flex;
+  gap: 10px;
+  transition: opacity 0.25s ease;
+}
+
+.hud-stats.hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.hud-restore-btn {
+  position: fixed;
+  bottom: 14px;
+  right: 16px;
+  z-index: 25;
+  border: 1px solid var(--hud-border);
+  background: var(--hud-bg);
+  color: var(--hud-text);
+  backdrop-filter: blur(10px);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.25s ease;
+}
+
+.hud-restore-btn.visible {
+  opacity: 0.65;
+  pointer-events: auto;
+}
+
+.hud-restore-btn.visible:hover {
+  opacity: 1;
+}
