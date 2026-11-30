@@ -22,6 +22,7 @@ sceneManager.timeOfDay.bindEmissiveMaterials(world.windowMaterial, world.headlig
 const activeOptions: DistrictRoadOptions = {
   pattern: 'grid',
   density: 'normal',
+  outerAvenue: 'auto',
 };
 
 const showPlanHint = (plan: DistrictRoadPlan): void => {
@@ -30,8 +31,9 @@ const showPlanHint = (plan: DistrictRoadPlan): void => {
     return;
   }
   const thinCount = plan.roads.filter((r) => r.kind === 'thin').length;
+  const avenuePart = plan.outerAvenueCount > 0 ? ` · 외곽 대로(주황)` : '';
   hud.setHint(
-    `미리보기: T자 진입로 ${plan.tJunctions.length}개(파랑) · 얇은 내부 도로 ${thinCount}개(초록) · 옵션 선택 후 확정`,
+    `미리보기: T자 진입로 ${plan.tJunctions.length}개(파랑) · 내부 도로 ${thinCount}개(초록)${avenuePart} · 옵션 선택 후 확정`,
     'snap',
   );
 };
@@ -97,12 +99,18 @@ const hud = new HudOverlay(hudRoot, {
     const plan = world.updatePendingOptions(activeOptions);
     if (plan) showPlanHint(plan);
   },
+  onOuterAvenueChange: (mode) => {
+    activeOptions.outerAvenue = mode;
+    const plan = world.updatePendingOptions(activeOptions);
+    if (plan) showPlanHint(plan);
+  },
   onConfirmPreview: () => {
     const record = world.confirmPendingDistrict();
     exitPreviewMode();
     if (record) {
+      const avText = record.buildResult.outerAvenueCount > 0 ? ' · 외곽 대로 포함' : '';
       hud.setHint(
-        `구역 확정 완료! T자 진입로 ${record.buildResult.junctionCount}개 · 얇은 내부 도로 ${record.buildResult.thinRoadCount}개 생성`,
+        `구역 확정 완료! T자 진입로 ${record.buildResult.junctionCount}개 · 내부 도로 ${record.buildResult.thinRoadCount}개${avText}`,
         'snap',
       );
     }

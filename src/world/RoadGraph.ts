@@ -551,8 +551,13 @@ export class RoadGraph {
 
   /**
    * Finds the closest snappable road sidewalk edge within snapThreshold meters.
+   * Optional `canSnapPoint` filters out inaccessible road edges (e.g. inside an existing district).
    */
-  public findRoadEdgeSnap(worldPt: THREE.Vector2, snapThreshold = 3.2): RoadSnapHit | null {
+  public findRoadEdgeSnap(
+    worldPt: THREE.Vector2,
+    snapThreshold = 3.2,
+    canSnapPoint?: (edgePoint: THREE.Vector2, seg: RoadSegment) => boolean,
+  ): RoadSnapHit | null {
     let bestHit: RoadSnapHit | null = null;
     let bestDist = Infinity;
 
@@ -594,25 +599,35 @@ export class RoadGraph {
 
       const rel = new THREE.Vector2(worldPt.x - sampleCenter.x, worldPt.y - sampleCenter.z);
       const signedDist = rel.dot(rightNormal);
-      const side: 1 | -1 = signedDist >= 0 ? 1 : -1;
+      const preferredSide: 1 | -1 = signedDist >= 0 ? 1 : -1;
+      const sidesToTry: (1 | -1)[] = canSnapPoint
+        ? [preferredSide, (preferredSide * -1) as 1 | -1]
+        : [preferredSide];
 
-      const evaluated = this.evaluateRoadEdgePoint(seg, tBest, side);
-      const distToEdge = worldPt.distanceTo(evaluated.edgePoint);
+      for (const side of sidesToTry) {
+        const evaluated = this.evaluateRoadEdgePoint(seg, tBest, side);
+        if (canSnapPoint && !canSnapPoint(evaluated.edgePoint, seg)) continue;
 
-      // Snap if cursor is within threshold outside edge, OR hovering on top of the road corridor
-      const withinSnap = distToEdge <= snapThreshold || Math.abs(signedDist) <= seg.totalHalfWidth + snapThreshold;
-      if (withinSnap && distToEdge < bestDist) {
-        bestDist = distToEdge;
-        bestHit = {
-          segmentId: seg.id,
-          t: tBest,
-          side,
-          centerPoint: evaluated.centerPoint,
-          edgePoint: evaluated.edgePoint,
-          tangent: evaluated.tangent,
-          outwardNormal: evaluated.outwardNormal,
-          distToEdge,
-        };
+        const distToEdge = worldPt.distanceTo(evaluated.edgePoint);
+        const distToCenter = worldPt.distanceTo(evaluated.centerPoint);
+
+        // Snap only when cursor is actually within threshold of the finite road segment or edge
+        const withinSnap =
+          distToEdge <= snapThreshold || distToCenter <= seg.totalHalfWidth + snapThreshold;
+        if (withinSnap && distToEdge < bestDist) {
+          bestDist = distToEdge;
+          bestHit = {
+            segmentId: seg.id,
+            t: tBest,
+            side,
+            centerPoint: evaluated.centerPoint,
+            edgePoint: evaluated.edgePoint,
+            tangent: evaluated.tangent,
+            outwardNormal: evaluated.outwardNormal,
+            distToEdge,
+          };
+        }
+        break;
       }
     }
 

@@ -1,7 +1,7 @@
 import { RenderStats } from '../engine/SceneManager';
 import { TimePreset } from '../engine/TimeOfDay';
 import { DrawToolMode } from '../tools/ZoneDrawer';
-import { RoadDensity, RoadPattern } from '../world/DistrictRoadGenerator';
+import { OuterAvenueMode, RoadDensity, RoadPattern } from '../world/DistrictRoadGenerator';
 
 export interface HudCallbacks {
   onTimeChange: (preset: TimePreset) => void;
@@ -11,6 +11,7 @@ export interface HudCallbacks {
   onToolModeChange: (mode: DrawToolMode) => void;
   onPatternChange: (pattern: RoadPattern) => void;
   onDensityChange: (density: RoadDensity) => void;
+  onOuterAvenueChange: (mode: OuterAvenueMode) => void;
   onConfirmPreview: () => void;
   onCancelPreview: () => void;
   onUndo: () => void;
@@ -103,6 +104,23 @@ export class HudOverlay {
       densityGroup.appendChild(btn);
     }
 
+    const avenueGroup = this.createGroup('외곽 대로');
+    const avenueOpts: { id: OuterAvenueMode; label: string }[] = [
+      { id: 'auto', label: '자동' },
+      { id: 'on', label: '켬' },
+      { id: 'off', label: '끔' },
+    ];
+    const avenueButtons: HTMLButtonElement[] = [];
+    for (const opt of avenueOpts) {
+      const btn = this.createButton(opt.label, opt.id === 'auto', () => {
+        avenueButtons.forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        callbacks.onOuterAvenueChange(opt.id);
+      });
+      avenueButtons.push(btn);
+      avenueGroup.appendChild(btn);
+    }
+
     const confirmGroup = this.createGroup('');
     const confirmBtn = this.createButton('확정 (Enter)', false, () => callbacks.onConfirmPreview());
     confirmBtn.classList.add('hud-btn-confirm');
@@ -113,6 +131,8 @@ export class HudOverlay {
     this.previewPanel.appendChild(patternGroup);
     this.previewPanel.appendChild(this.createDivider());
     this.previewPanel.appendChild(densityGroup);
+    this.previewPanel.appendChild(this.createDivider());
+    this.previewPanel.appendChild(avenueGroup);
     this.previewPanel.appendChild(this.createDivider());
     this.previewPanel.appendChild(confirmGroup);
     root.appendChild(this.previewPanel);

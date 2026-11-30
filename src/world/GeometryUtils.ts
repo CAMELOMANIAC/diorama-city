@@ -51,6 +51,27 @@ export function segmentsProperlyIntersect(
   return t > eps && t < 1 - eps && u > eps && u < 1 - eps;
 }
 
+export function projectPointToSegment2D(
+  p: THREE.Vector2,
+  a: THREE.Vector2,
+  b: THREE.Vector2,
+): { point: THREE.Vector2; t: number; dist: number } {
+  const abx = b.x - a.x;
+  const aby = b.y - a.y;
+  const lenSq = abx * abx + aby * aby;
+  if (lenSq < 1e-8) {
+    return { point: a.clone(), t: 0, dist: p.distanceTo(a) };
+  }
+  const t = THREE.MathUtils.clamp(((p.x - a.x) * abx + (p.y - a.y) * aby) / lenSq, 0, 1);
+  const projX = a.x + abx * t;
+  const projY = a.y + aby * t;
+  return {
+    point: new THREE.Vector2(projX, projY),
+    t,
+    dist: Math.hypot(p.x - projX, p.y - projY),
+  };
+}
+
 export function distToSegment2D(
   p: THREE.Vector2,
   a: THREE.Vector2,
@@ -64,6 +85,15 @@ export function distToSegment2D(
   const projX = a.x + abx * t;
   const projY = a.y + aby * t;
   return Math.hypot(p.x - projX, p.y - projY);
+}
+
+export function isPointStrictlyInsidePolygon(
+  pt: THREE.Vector2,
+  poly: THREE.Vector2[],
+  boundaryEps = 0.08,
+): boolean {
+  if (distToPolygonBoundary(pt, poly) <= boundaryEps) return false;
+  return pointInPolygon(pt, poly);
 }
 
 export function polylineSelfIntersects(points: THREE.Vector2[], closed: boolean): boolean {
@@ -102,16 +132,27 @@ export function polygonsOverlap(polyA: THREE.Vector2[], polyB: THREE.Vector2[]):
     }
   }
 
-  // 2. Check interior containment using edge midpoints nudged inward or centroids
+  // 2. Check if any edge midpoint of one polygon cuts strictly inside the other
+  const mid = new THREE.Vector2();
+  for (let i = 0; i < polyA.length; i++) {
+    mid.lerpVectors(polyA[i], polyA[(i + 1) % polyA.length], 0.5);
+    if (isPointStrictlyInsidePolygon(mid, polyB, 0.12)) return true;
+  }
+  for (let i = 0; i < polyB.length; i++) {
+    mid.lerpVectors(polyB[i], polyB[(i + 1) % polyB.length], 0.5);
+    if (isPointStrictlyInsidePolygon(mid, polyA, 0.12)) return true;
+  }
+
+  // 3. Check interior containment using centroids (strictly inside, ignoring shared edges)
   const centerA = new THREE.Vector2();
   for (const p of polyA) centerA.add(p);
   centerA.divideScalar(polyA.length);
-  if (pointInPolygon(centerA, polyB)) return true;
+  if (isPointStrictlyInsidePolygon(centerA, polyB, 0.12)) return true;
 
   const centerB = new THREE.Vector2();
   for (const p of polyB) centerB.add(p);
   centerB.divideScalar(polyB.length);
-  if (pointInPolygon(centerB, polyA)) return true;
+  if (isPointStrictlyInsidePolygon(centerB, polyA, 0.12)) return true;
 
   return false;
 }

@@ -1,17 +1,29 @@
 import * as THREE from 'three';
 import {
-  pointInPolygon,
+  isPointStrictlyInsidePolygon,
   polygonSignedArea,
   polygonsOverlap,
   polylineSelfIntersects,
+  projectPointToSegment2D,
 } from '../world/GeometryUtils';
 import { RoadGraph, RoadSnapHit } from '../world/RoadGraph';
 
 export type DrawToolMode = 'camera' | 'polygon';
 
+export interface DistrictSnapHit {
+  districtIndex: number;
+  point: THREE.Vector2;
+  edgeIndex: number;
+  edgeT: number;
+  tangent: THREE.Vector2;
+  isVertex: boolean;
+  distToEdge: number;
+}
+
 export interface DraftVertex {
   point: THREE.Vector2;
   roadSnap: RoadSnapHit | null;
+  districtSnap: DistrictSnapHit | null;
 }
 
 export interface SharedRoadEdge {
@@ -61,6 +73,7 @@ export class ZoneDrawer {
 
   private readonly freeEdgeMat = new THREE.LineBasicMaterial({ color: 0xd97736 });
   private readonly snapEdgeMat = new THREE.LineBasicMaterial({ color: 0x2574d9 });
+  private readonly districtEdgeMat = new THREE.LineBasicMaterial({ color: 0x1f9d74 });
   private readonly invalidEdgeMat = new THREE.LineBasicMaterial({ color: 0xdc4444 });
   private readonly validFillMat = new THREE.MeshBasicMaterial({
     color: 0x4b93e6,
@@ -80,6 +93,7 @@ export class ZoneDrawer {
   private readonly vertexGeo = new THREE.CylinderGeometry(0.28, 0.28, 0.16, 16);
   private readonly freeVertexMat = new THREE.MeshBasicMaterial({ color: 0xd97736 });
   private readonly snapVertexMat = new THREE.MeshBasicMaterial({ color: 0x2574d9 });
+  private readonly districtVertexMat = new THREE.MeshBasicMaterial({ color: 0x1f9d74 });
   private readonly startVertexMat = new THREE.MeshBasicMaterial({ color: 0x2f9e62 });
 
   constructor(
@@ -193,24 +207,201 @@ export class ZoneDrawer {
     );
   }
 
+  private isInsideAnyDistrict(pt: THREE.Vector2, existingPolys: THREE.Vector2[][], eps = 0.08): boolean {
+    for (const poly of existingPolys) {
+      if (isPointStrictlyInsidePolygon(pt, poly, eps)) return true;
+    }
+    return false;
+  }
+
   /**
-   * Resolves raw ground cursor position into a snapped DraftVertex (road edge or free ground).
+   * Finds the closest vertex or boundary edge on any existing district polygon.
+   */
+  private findDistrictBoundarySnap(
+    worldPt: THREE.Vector2,
+    existingPolys: THREE.Vector2[][],
+    vertexThreshold = 1.25,
+    edgeThreshold = 2.2,
+  ): DistrictSnapHit | null {
+    let bestVertex: DistrictSnapHit | null = null;
+    let bestEdge: DistrictSnapHit | null = null;
+
+    for (let dIdx = 0; dIdx < existingPolys.length; dIdx++) {
+      const poly = existingPolys[dIdx];
+      if (poly.length < 3) continue;
+
+      for (let i = 0; i < poly.length; i++) {
+        const a = poly[i];
+        const b = poly[(i + 1) % poly.length];
+        const edgeVec = b.clone().sub(a);
+        const edgeLen = edgeVec.length();
+        if (edgeLen < 1e-4) continue;
+        const tangent = edgeVec.divideScalar(edgeLen);
+
+        const dVert = worldPt.distanceTo(a);
+        if (dVert <= vertexThreshold && (!bestVertex || dVert < bestVertex.distToEdge)) {
+          bestVertex = {
+            districtIndex: dIdx,
+            point: a.clone(),
+            edgeIndex: i,
+            edgeT: 0,
+            tangent,
+            isVertex: true,
+            distToEdge: dVert,
+          };
+        }
+
+        const proj = projectPointToSegment2D(worldPt, a, b);
+        if (proj.dist <= edgeThreshold && (!bestEdge || proj.dist < bestEdge.distToEdge)) {
+          bestEdge = {
+            districtIndex: dIdx,
+            point: proj.point,
+            edgeIndex: i,
+            edgeT: proj.t,
+            tangent,
+            isVertex: false,
+            distToEdge: proj.dist,
+          };
+        }
+      }
+    }
+
+    return bestVertex ?? bestEdge;
+  }
+
+  /**
+   * Traces the shorter perimeter path along an existing district polygon between two boundary snaps.
+   */
+  private traceDistrictBoundaryPath(
+    poly: THREE.Vector2[],
+    snapA: DistrictSnapHit,
+    snapB: DistrictSnapHit,
+  ): THREE.Vector2[] {
+    const n = poly.length;
+    if (n < 3) return [snapA.point.clone(), snapB.point.clone()];
+
+    // Compute cumulative perimeter distances for each vertex
+    const cumLen: number[] = [0];
+    for (let i = 0; i < n; i++) {
+      const len = poly[i].distanceTo(poly[(i + 1) % n]);
+      cumLen.push(cumLen[i] + len);
+    }
+    const totalPerim = cumLen[n];
+    if (totalPerim < 1e-4) return [snapA.point.clone(), snapB.point.clone()];
+
+    const edgeLenA = poly[snapA.edgeIndex].distanceTo(poly[(snapA.edgeIndex + 1) % n]);
+    const edgeLenB = poly[snapB.edgeIndex].distanceTo(poly[(snapB.edgeIndex + 1) % n]);
+    const sA = cumLen[snapA.edgeIndex] + edgeLenA * snapA.edgeT;
+    const sB = cumLen[snapB.edgeIndex] + edgeLenB * snapB.edgeT;
+
+    const fwdDist = (sB - sA + totalPerim) % totalPerim;
+    const bwdDist = (sA - sB + totalPerim) % totalPerim;
+
+    if (Math.min(fwdDist, bwdDist) < 0.05) {
+      return [snapA.point.clone(), snapB.point.clone()];
+    }
+
+    const pts: THREE.Vector2[] = [snapA.point.clone()];
+    const pushIfFar = (p: THREE.Vector2): void => {
+      if (pts[pts.length - 1].distanceTo(p) > 0.05) {
+        pts.push(p.clone());
+      }
+    };
+
+    if (fwdDist <= bwdDist) {
+      // Walk forward from snapA to snapB
+      let idx = snapA.edgeIndex;
+      if (idx !== snapB.edgeIndex || snapB.edgeT < snapA.edgeT) {
+        let safety = 0;
+        while (safety++ < n + 1) {
+          const nextVertexIdx = (idx + 1) % n;
+          pushIfFar(poly[nextVertexIdx]);
+          idx = nextVertexIdx;
+          if (idx === snapB.edgeIndex) break;
+        }
+      }
+    } else {
+      // Walk backward from snapA to snapB
+      let idx = snapA.edgeIndex;
+      if (idx !== snapB.edgeIndex || snapB.edgeT > snapA.edgeT) {
+        let safety = 0;
+        while (safety++ < n + 1) {
+          pushIfFar(poly[idx]);
+          idx = (idx - 1 + n) % n;
+          if (idx === snapB.edgeIndex) break;
+        }
+      }
+    }
+
+    pushIfFar(snapB.point);
+    return pts.length >= 2 ? pts : [snapA.point.clone(), snapB.point.clone()];
+  }
+
+  /**
+   * Resolves raw ground cursor position into a snapped DraftVertex (road edge, district boundary, or free ground).
+   * Preserves both roadSnap and districtSnap when a point sits on their shared corner/edge.
    */
   private resolveVertex(rawPt: THREE.Vector2): DraftVertex {
-    const roadSnap = this.roadGraph.findRoadEdgeSnap(rawPt, 3.0);
-    if (roadSnap) {
-      return { point: roadSnap.edgePoint.clone(), roadSnap };
+    const existingPolys = this.callbacks.getExistingDistrictPolygons();
+
+    const canSnapRoadEdge = (edgePoint: THREE.Vector2): boolean =>
+      !this.isInsideAnyDistrict(edgePoint, existingPolys, 0.12);
+
+    const roadSnap = this.roadGraph.findRoadEdgeSnap(rawPt, 3.0, canSnapRoadEdge);
+    const districtSnap = this.findDistrictBoundarySnap(rawPt, existingPolys);
+
+    // 1. Prefer exact district corner vertex when very close
+    if (districtSnap?.isVertex) {
+      const snappedPt = districtSnap.point.clone();
+      const coRoadSnap = this.roadGraph.findRoadEdgeSnap(snappedPt, 0.45, canSnapRoadEdge);
+      return {
+        point: snappedPt,
+        roadSnap: coRoadSnap && coRoadSnap.distToEdge <= 0.45 ? coRoadSnap : null,
+        districtSnap,
+      };
     }
-    return { point: rawPt.clone(), roadSnap: null };
+
+    // 2. Compare road edge snap vs district boundary edge snap
+    if (roadSnap && districtSnap) {
+      if (roadSnap.distToEdge <= districtSnap.distToEdge + 0.25) {
+        const snappedPt = roadSnap.edgePoint.clone();
+        const coDistrictSnap = this.findDistrictBoundarySnap(snappedPt, existingPolys, 0.45, 0.35);
+        return {
+          point: snappedPt,
+          roadSnap,
+          districtSnap: coDistrictSnap,
+        };
+      } else {
+        const snappedPt = districtSnap.point.clone();
+        const coRoadSnap = this.roadGraph.findRoadEdgeSnap(snappedPt, 0.35, canSnapRoadEdge);
+        return {
+          point: snappedPt,
+          roadSnap: coRoadSnap && coRoadSnap.distToEdge <= 0.35 ? coRoadSnap : null,
+          districtSnap,
+        };
+      }
+    }
+
+    if (roadSnap) {
+      return { point: roadSnap.edgePoint.clone(), roadSnap, districtSnap: null };
+    }
+
+    if (districtSnap) {
+      return { point: districtSnap.point.clone(), roadSnap: null, districtSnap };
+    }
+
+    return { point: rawPt.clone(), roadSnap: null, districtSnap: null };
   }
 
   /**
    * Builds the polyline between two adjacent vertices.
-   * If both lie on the same road segment & same side, automatically hugs the road curve!
+   * Hugs road curves when both lie on the same road segment & side,
+   * or hugs an existing district boundary when both lie on the same district.
    */
   private buildEdgePath(a: DraftVertex, b: DraftVertex): {
     points: THREE.Vector2[];
     isRoadHugging: boolean;
+    isDistrictHugging: boolean;
     sharedMeta?: SharedRoadEdge;
   } {
     if (
@@ -230,6 +421,7 @@ export class ZoneDrawer {
         return {
           points: arc,
           isRoadHugging: true,
+          isDistrictHugging: false,
           sharedMeta: {
             segmentId: a.roadSnap.segmentId,
             tStart: a.roadSnap.t,
@@ -240,22 +432,51 @@ export class ZoneDrawer {
         };
       }
     }
+
+    if (
+      a.districtSnap &&
+      b.districtSnap &&
+      a.districtSnap.districtIndex === b.districtSnap.districtIndex
+    ) {
+      const existingPolys = this.callbacks.getExistingDistrictPolygons();
+      const poly = existingPolys[a.districtSnap.districtIndex];
+      if (poly) {
+        const path = this.traceDistrictBoundaryPath(poly, a.districtSnap, b.districtSnap);
+        if (path.length >= 2) {
+          return {
+            points: path,
+            isRoadHugging: false,
+            isDistrictHugging: true,
+          };
+        }
+      }
+    }
+
     return {
       points: [a.point.clone(), b.point.clone()],
       isRoadHugging: false,
+      isDistrictHugging: false,
     };
   }
 
   /**
-   * Expands a vertex list into its full high-resolution polygon boundary (with curved road edges).
+   * Expands a vertex list into its full high-resolution polygon boundary (with curved road & district edges).
    */
   private expandBoundary(verts: DraftVertex[], closed: boolean): {
     boundary: THREE.Vector2[];
-    edgeSegments: { points: THREE.Vector2[]; isRoadHugging: boolean }[];
+    edgeSegments: {
+      points: THREE.Vector2[];
+      isRoadHugging: boolean;
+      isDistrictHugging: boolean;
+    }[];
     sharedRoadEdges: SharedRoadEdge[];
   } {
     const boundary: THREE.Vector2[] = [];
-    const edgeSegments: { points: THREE.Vector2[]; isRoadHugging: boolean }[] = [];
+    const edgeSegments: {
+      points: THREE.Vector2[];
+      isRoadHugging: boolean;
+      isDistrictHugging: boolean;
+    }[] = [];
     const sharedRoadEdges: SharedRoadEdge[] = [];
 
     const count = closed ? verts.length : verts.length - 1;
@@ -263,7 +484,11 @@ export class ZoneDrawer {
       const a = verts[i];
       const b = verts[(i + 1) % verts.length];
       const edge = this.buildEdgePath(a, b);
-      edgeSegments.push({ points: edge.points, isRoadHugging: edge.isRoadHugging });
+      edgeSegments.push({
+        points: edge.points,
+        isRoadHugging: edge.isRoadHugging,
+        isDistrictHugging: edge.isDistrictHugging,
+      });
       if (edge.sharedMeta) {
         sharedRoadEdges.push(edge.sharedMeta);
       }
@@ -288,13 +513,9 @@ export class ZoneDrawer {
   private validateCandidate(candidate: DraftVertex, closing: boolean): string | null {
     const existingPolys = this.callbacks.getExistingDistrictPolygons();
 
-    // 1. Check candidate point isn't strictly inside an existing district
-    if (!closing) {
-      for (const poly of existingPolys) {
-        if (pointInPolygon(candidate.point, poly)) {
-          return '다른 구역 내부에는 찍을 수 없습니다';
-        }
-      }
+    // 1. Check candidate point isn't strictly inside an existing district (boundary points are allowed!)
+    if (!closing && this.isInsideAnyDistrict(candidate.point, existingPolys, 0.08)) {
+      return '다른 구역 내부에는 찍을 수 없습니다';
     }
 
     if (this.vertices.length === 0) return null;
@@ -304,7 +525,7 @@ export class ZoneDrawer {
     const target = closing ? this.vertices[0] : candidate;
     const edge = this.buildEdgePath(prev, target);
 
-    if (!edge.isRoadHugging && this.roadGraph.segmentCrossesRoad(prev.point, target.point)) {
+    if (!edge.isRoadHugging && !edge.isDistrictHugging && this.roadGraph.segmentCrossesRoad(prev.point, target.point)) {
       return '기존 도로를 가로지를 수 없습니다 (도로 한쪽 편에 맞춰 그려주세요)';
     }
 
@@ -328,7 +549,7 @@ export class ZoneDrawer {
       // Also ensure interior doesn't swallow a road segment
       for (const seg of this.roadGraph.segments) {
         for (let i = 0; i < seg.samples.length; i += 2) {
-          if (pointInPolygon(seg.samples[i].point, boundary)) {
+          if (isPointStrictlyInsidePolygon(seg.samples[i].point, boundary, 0.15)) {
             return '기존 도로를 구역 안에 포함할 수 없습니다';
           }
         }
@@ -365,18 +586,29 @@ export class ZoneDrawer {
       this.cursorRing.position.set(resolved.point.x, 0.2, resolved.point.y);
       this.cursorRing.visible = true;
       const ringMat = this.cursorRing.material as THREE.MeshBasicMaterial;
+      const barMat = this.cursorTangentBar.material as THREE.MeshBasicMaterial;
 
       if (this.hoverInvalidReason) {
         ringMat.color.setHex(0xdc4444);
         this.cursorTangentBar.visible = false;
       } else if (resolved.roadSnap) {
         ringMat.color.setHex(0x2574d9);
+        barMat.color.setHex(0x2574d9);
         this.cursorTangentBar.position.set(resolved.point.x, 0.21, resolved.point.y);
         this.cursorTangentBar.rotation.y = -Math.atan2(
           resolved.roadSnap.tangent.y,
           resolved.roadSnap.tangent.x,
         );
         this.cursorTangentBar.visible = true;
+      } else if (resolved.districtSnap) {
+        ringMat.color.setHex(0x1f9d74);
+        barMat.color.setHex(0x1f9d74);
+        this.cursorTangentBar.position.set(resolved.point.x, 0.21, resolved.point.y);
+        this.cursorTangentBar.rotation.y = -Math.atan2(
+          resolved.districtSnap.tangent.y,
+          resolved.districtSnap.tangent.x,
+        );
+        this.cursorTangentBar.visible = !resolved.districtSnap.isVertex;
       } else {
         ringMat.color.setHex(0xd97736);
         this.cursorTangentBar.visible = false;
@@ -397,13 +629,26 @@ export class ZoneDrawer {
       this.callbacks.onStatusHint?.(
         willHug
           ? '도로 곡선을 따라 경계가 자동 연결됩니다 · 클릭하여 확정'
-          : '기존 도로 가장자리에 스냅됨 · 같은 도로의 다른 지점을 클릭하면 곡선을 따라갑니다',
+          : '도로 가장자리에 스냅됨 · 같은 도로의 다른 지점을 클릭하면 곡선을 따라갑니다',
+        'snap',
+      );
+    } else if (resolved.districtSnap) {
+      const prev = this.vertices[this.vertices.length - 1];
+      const willHugDistrict =
+        prev?.districtSnap &&
+        prev.districtSnap.districtIndex === resolved.districtSnap.districtIndex;
+      this.callbacks.onStatusHint?.(
+        willHugDistrict
+          ? '기존 구역 경계를 따라 빈틈없이 자동 연결됩니다 · 클릭하여 확정'
+          : resolved.districtSnap.isVertex
+            ? '기존 구역 꼭짓점에 스냅됨 · 인접 구역을 빈틈없이 이어 그릴 수 있습니다'
+            : '기존 구역 경계에 스냅됨 · 같은 구역의 다른 지점을 클릭하면 경계를 따라갑니다',
         'snap',
       );
     } else {
       this.callbacks.onStatusHint?.(
         this.vertices.length === 0
-          ? '기존 도로 가장자리에 커서를 대면 자동 스냅됩니다 · 클릭으로 시작'
+          ? '도로 가장자리나 기존 구역 경계에 커서를 대면 자동 스냅됩니다 · 클릭으로 시작'
           : `꼭짓점 ${this.vertices.length}개 · 계속 클릭하거나 시작점 클릭/Enter로 확정 (Backspace 되돌리기)`,
         'normal',
       );
@@ -484,7 +729,9 @@ export class ZoneDrawer {
           ? this.startVertexMat
           : v.roadSnap
             ? this.snapVertexMat
-            : this.freeVertexMat;
+            : v.districtSnap
+              ? this.districtVertexMat
+              : this.freeVertexMat;
       const pin = new THREE.Mesh(this.vertexGeo, mat);
       pin.position.set(v.point.x, 0.16, v.point.y);
       this.draftGroup.add(pin);
@@ -494,7 +741,12 @@ export class ZoneDrawer {
     if (this.vertices.length >= 2) {
       const { edgeSegments } = this.expandBoundary(this.vertices, false);
       for (const seg of edgeSegments) {
-        this.addEdgeLine(seg.points, seg.isRoadHugging ? this.snapEdgeMat : this.freeEdgeMat);
+        const edgeMat = seg.isRoadHugging
+          ? this.snapEdgeMat
+          : seg.isDistrictHugging
+            ? this.districtEdgeMat
+            : this.freeEdgeMat;
+        this.addEdgeLine(seg.points, edgeMat);
       }
     }
 
@@ -506,17 +758,20 @@ export class ZoneDrawer {
         ? this.invalidEdgeMat
         : liveEdge.isRoadHugging
           ? this.snapEdgeMat
-          : this.freeEdgeMat;
+          : liveEdge.isDistrictHugging
+            ? this.districtEdgeMat
+            : this.freeEdgeMat;
       this.addEdgeLine(liveEdge.points, liveMat);
 
       // Preview closing edge when >= 2 vertices already placed and not hovering start
       if (this.vertices.length >= 2 && !this.hoverCanClose) {
         const closeEdge = this.buildEdgePath(this.hoverVertex, this.vertices[0]);
-        this.addEdgeLine(
-          closeEdge.points,
-          closeEdge.isRoadHugging ? this.snapEdgeMat : this.freeEdgeMat,
-          0.45,
-        );
+        const closeMat = closeEdge.isRoadHugging
+          ? this.snapEdgeMat
+          : closeEdge.isDistrictHugging
+            ? this.districtEdgeMat
+            : this.freeEdgeMat;
+        this.addEdgeLine(closeEdge.points, closeMat, 0.45);
       }
     }
 
