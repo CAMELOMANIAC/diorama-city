@@ -9,6 +9,7 @@ export interface HudCallbacks {
   onTiltShiftToggle: (enabled: boolean) => void;
   onWallpaperModeToggle: (enabled: boolean) => void;
   onToolModeChange: (mode: DrawToolMode) => void;
+  onTopViewToggle: () => void;
   onPatternChange: (pattern: RoadPattern) => void;
   onDensityChange: (density: RoadDensity) => void;
   onOuterAvenueChange: (mode: OuterAvenueMode) => void;
@@ -25,6 +26,7 @@ export class HudOverlay {
   private readonly hintPill: HTMLDivElement;
   private readonly statsEl: HTMLDivElement;
   private readonly restoreBtn: HTMLButtonElement;
+  private readonly topViewBtn: HTMLButtonElement;
   private readonly toolButtons = new Map<DrawToolMode, HTMLButtonElement>();
 
   private wallpaperMode = false;
@@ -47,7 +49,7 @@ export class HudOverlay {
       { id: 'polygon', label: 'Zone (2)' },
     ];
     for (const opt of toolOpts) {
-      const btn = this.createButton(opt.label, opt.id === 'polygon', () => {
+      const btn = this.createButton(opt.label, opt.id === 'camera', () => {
         this.selectTool(opt.id, callbacks.onToolModeChange);
       });
       this.toolButtons.set(opt.id, btn);
@@ -55,8 +57,10 @@ export class HudOverlay {
     }
 
     const actionGroup = this.createGroup('');
+    this.topViewBtn = this.createButton('Top (T)', false, () => callbacks.onTopViewToggle());
     const undoBtn = this.createButton('Undo', false, () => callbacks.onUndo());
     const clearBtn = this.createButton('Clear', false, () => callbacks.onClear());
+    actionGroup.appendChild(this.topViewBtn);
     actionGroup.appendChild(undoBtn);
     actionGroup.appendChild(clearBtn);
 
@@ -73,7 +77,6 @@ export class HudOverlay {
     const patternOpts: { id: RoadPattern; label: string }[] = [
       { id: 'grid', label: '직교' },
       { id: 'organic', label: '곡선' },
-      { id: 'culdesac', label: '골목' },
       { id: 'radial', label: '로터리' },
     ];
     const patternButtons: HTMLButtonElement[] = [];
@@ -211,6 +214,8 @@ export class HudOverlay {
         } else if (e.key === 'Escape') {
           e.preventDefault();
           callbacks.onCancelPreview();
+        } else if (k === 't' && !this.wallpaperMode) {
+          callbacks.onTopViewToggle();
         }
         return;
       }
@@ -220,11 +225,22 @@ export class HudOverlay {
       } else if (!this.wallpaperMode) {
         if (k === '1') this.selectTool('camera', callbacks.onToolModeChange);
         else if (k === '2') this.selectTool('polygon', callbacks.onToolModeChange);
+        else if (k === 't') callbacks.onTopViewToggle();
         else if ((e.ctrlKey || e.metaKey) && k === 'z') {
           e.preventDefault();
           callbacks.onUndo();
         }
       }
+    });
+  }
+
+  public setTopViewActive(active: boolean): void {
+    this.topViewBtn.classList.toggle('active', active);
+  }
+
+  public setToolMode(mode: DrawToolMode): void {
+    this.toolButtons.forEach((btn, id) => {
+      btn.classList.toggle('active', id === mode);
     });
   }
 

@@ -25,15 +25,21 @@ const activeOptions: DistrictRoadOptions = {
   outerAvenue: 'auto',
 };
 
+let userTiltShiftEnabled = true;
+let isTopView = false;
+
+const syncTiltShift = (): void => {
+  appEl.classList.toggle('tilt-shift-disabled', !userTiltShiftEnabled || isTopView);
+};
+
 const showPlanHint = (plan: DistrictRoadPlan): void => {
   if (plan.fallbackNote) {
     hud.setHint(`${plan.fallbackNote} · 옵션을 바꾸거나 Enter로 확정하세요`, 'normal');
     return;
   }
-  const thinCount = plan.roads.filter((r) => r.kind === 'thin').length;
   const avenuePart = plan.outerAvenueCount > 0 ? ` · 외곽 대로(주황)` : '';
   hud.setHint(
-    `미리보기: T자 진입로 ${plan.tJunctions.length}개(파랑) · 내부 도로 ${thinCount}개(초록)${avenuePart} · 옵션 선택 후 확정`,
+    `미리보기: 진입로 ${plan.entranceCount}개(파랑) · 내부 도로 ${plan.localRoadCount}개(초록)${avenuePart} · 옵션 선택 후 확정`,
     'snap',
   );
 };
@@ -67,7 +73,8 @@ const hud = new HudOverlay(hudRoot, {
   onTimeChange: (preset) => sceneManager.timeOfDay.setPreset(preset),
   onFpsChange: (fps) => sceneManager.setFpsCap(fps),
   onTiltShiftToggle: (enabled) => {
-    appEl.classList.toggle('tilt-shift-disabled', !enabled);
+    userTiltShiftEnabled = enabled;
+    syncTiltShift();
   },
   onWallpaperModeToggle: (enabled) => {
     if (enabled) {
@@ -77,6 +84,8 @@ const hud = new HudOverlay(hudRoot, {
       }
       zoneDrawer.setMode('camera');
       sceneManager.setLeftDragOrbit(true);
+      hud.setToolMode('camera');
+      sceneManager.setTopView(false);
     }
     sceneManager.setWallpaperSway(enabled);
   },
@@ -88,6 +97,10 @@ const hud = new HudOverlay(hudRoot, {
     zoneDrawer.setPaused(false);
     zoneDrawer.setMode(mode);
     sceneManager.setLeftDragOrbit(mode === 'camera');
+    sceneManager.setTopView(mode === 'polygon');
+  },
+  onTopViewToggle: () => {
+    sceneManager.toggleTopView();
   },
   onPatternChange: (pattern) => {
     activeOptions.pattern = pattern;
@@ -107,10 +120,14 @@ const hud = new HudOverlay(hudRoot, {
   onConfirmPreview: () => {
     const record = world.confirmPendingDistrict();
     exitPreviewMode();
+    zoneDrawer.setMode('camera');
+    sceneManager.setLeftDragOrbit(true);
+    hud.setToolMode('camera');
+    sceneManager.setTopView(false);
     if (record) {
       const avText = record.buildResult.outerAvenueCount > 0 ? ' · 외곽 대로 포함' : '';
       hud.setHint(
-        `구역 확정 완료! T자 진입로 ${record.buildResult.junctionCount}개 · 내부 도로 ${record.buildResult.thinRoadCount}개${avText}`,
+        `구역 확정 완료! 진입로 ${record.buildResult.junctionCount}개 · 내부 도로 ${record.buildResult.thinRoadCount}개${avText}`,
         'snap',
       );
     }
@@ -135,8 +152,16 @@ const hud = new HudOverlay(hudRoot, {
   },
 });
 
-zoneDrawer.setMode('polygon');
-sceneManager.setLeftDragOrbit(false);
+sceneManager.setOnTopViewChange((active) => {
+  isTopView = active;
+  hud.setTopViewActive(active);
+  syncTiltShift();
+});
+
+zoneDrawer.setMode('camera');
+sceneManager.setLeftDragOrbit(true);
+hud.setToolMode('camera');
+hud.setHint('Zone (2)를 눌러 구역을 그려보세요 · T로 탑뷰 전환', 'normal');
 
 sceneManager.start(
   (dt) => world.update(dt),

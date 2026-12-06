@@ -1,12 +1,13 @@
 import * as THREE from 'three';
 import {
   isPointStrictlyInsidePolygon,
+  pointInPolygon,
   polygonSignedArea,
   polygonsOverlap,
   polylineSelfIntersects,
   projectPointToSegment2D,
 } from '../world/GeometryUtils';
-import { RoadGraph, RoadSnapHit } from '../world/RoadGraph';
+import { RoadCenterSnapHit, RoadGraph } from '../world/RoadGraph';
 
 export type DrawToolMode = 'camera' | 'polygon';
 
@@ -22,7 +23,7 @@ export interface DistrictSnapHit {
 
 export interface DraftVertex {
   point: THREE.Vector2;
-  roadSnap: RoadSnapHit | null;
+  roadSnap: RoadCenterSnapHit | null;
   districtSnap: DistrictSnapHit | null;
 }
 
@@ -93,6 +94,7 @@ export class ZoneDrawer {
   private readonly vertexGeo = new THREE.CylinderGeometry(0.28, 0.28, 0.16, 16);
   private readonly freeVertexMat = new THREE.MeshBasicMaterial({ color: 0xd97736 });
   private readonly snapVertexMat = new THREE.MeshBasicMaterial({ color: 0x2574d9 });
+  private readonly nodeVertexMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b });
   private readonly districtVertexMat = new THREE.MeshBasicMaterial({ color: 0x1f9d74 });
   private readonly startVertexMat = new THREE.MeshBasicMaterial({ color: 0x2f9e62 });
 
@@ -161,7 +163,7 @@ export class ZoneDrawer {
     if (mode === 'polygon') {
       this.domElement.style.cursor = 'crosshair';
       this.callbacks.onStatusHint?.(
-        '기존 도로 가장자리에 커서를 대면 자동 스냅됩니다 · 클릭으로 꼭짓점 추가 · 시작점 클릭/Enter 확정',
+        '도로 교차점(꼭짓점)과 중심선에 자동 스냅됩니다 · 클릭으로 꼭짓점 추가 · 시작점 클릭/Enter 확정',
         'normal',
       );
     } else {
@@ -338,33 +340,41 @@ export class ZoneDrawer {
   }
 
   /**
-   * Resolves raw ground cursor position into a snapped DraftVertex (road edge, district boundary, or free ground).
-   * Preserves both roadSnap and districtSnap when a point sits on their shared corner/edge.
+   * Resolves raw ground cursor position into a snapped DraftVertex
+   * (road junction/endpoint node -> road centerline -> district boundary -> free ground).
    */
   private resolveVertex(rawPt: THREE.Vector2): DraftVertex {
     const existingPolys = this.callbacks.getExistingDistrictPolygons();
 
-    const canSnapRoadEdge = (edgePoint: THREE.Vector2): boolean =>
-      !this.isInsideAnyDistrict(edgePoint, existingPolys, 0.12);
+    const roadSnap = this.roadGraph.findRoadCenterSnap(rawPt, 1.65, 2.6);
+    const districtSnap = this.findDistrictBoundarySnap(rawPt, existingPolys, 1.25, 2.0);
 
-    const roadSnap = this.roadGraph.findRoadEdgeSnap(rawPt, 3.0, canSnapRoadEdge);
-    const districtSnap = this.findDistrictBoundarySnap(rawPt, existingPolys);
-
-    // 1. Prefer exact district corner vertex when very close
-    if (districtSnap?.isVertex) {
-      const snappedPt = districtSnap.point.clone();
-      const coRoadSnap = this.roadGraph.findRoadEdgeSnap(snappedPt, 0.45, canSnapRoadEdge);
+    // 1. Highest priority: exact road junction / corner / endpoint vertex
+    if (roadSnap?.isNode) {
+      const snappedPt = roadSnap.point.clone();
+      const coDistrictSnap = this.findDistrictBoundarySnap(snappedPt, existingPolys, 0.45, 0.45);
       return {
         point: snappedPt,
-        roadSnap: coRoadSnap && coRoadSnap.distToEdge <= 0.45 ? coRoadSnap : null,
+        roadSnap,
+        districtSnap: coDistrictSnap,
+      };
+    }
+
+    // 2. Exact existing district vertex
+    if (districtSnap?.isVertex) {
+      const snappedPt = districtSnap.point.clone();
+      const coRoadSnap = this.roadGraph.findRoadCenterSnap(snappedPt, 0.45, 0.45);
+      return {
+        point: snappedPt,
+        roadSnap: coRoadSnap,
         districtSnap,
       };
     }
 
-    // 2. Compare road edge snap vs district boundary edge snap
+    // 3. Road centerline vs district boundary edge
     if (roadSnap && districtSnap) {
-      if (roadSnap.distToEdge <= districtSnap.distToEdge + 0.25) {
-        const snappedPt = roadSnap.edgePoint.clone();
+      if (roadSnap.dist <= districtSnap.distToEdge + 0.3) {
+        const snappedPt = roadSnap.point.clone();
         const coDistrictSnap = this.findDistrictBoundarySnap(snappedPt, existingPolys, 0.45, 0.35);
         return {
           point: snappedPt,
@@ -373,17 +383,17 @@ export class ZoneDrawer {
         };
       } else {
         const snappedPt = districtSnap.point.clone();
-        const coRoadSnap = this.roadGraph.findRoadEdgeSnap(snappedPt, 0.35, canSnapRoadEdge);
+        const coRoadSnap = this.roadGraph.findRoadCenterSnap(snappedPt, 0.35, 0.35);
         return {
           point: snappedPt,
-          roadSnap: coRoadSnap && coRoadSnap.distToEdge <= 0.35 ? coRoadSnap : null,
+          roadSnap: coRoadSnap,
           districtSnap,
         };
       }
     }
 
     if (roadSnap) {
-      return { point: roadSnap.edgePoint.clone(), roadSnap, districtSnap: null };
+      return { point: roadSnap.point.clone(), roadSnap, districtSnap: null };
     }
 
     if (districtSnap) {
@@ -395,7 +405,7 @@ export class ZoneDrawer {
 
   /**
    * Builds the polyline between two adjacent vertices.
-   * Hugs road curves when both lie on the same road segment & side,
+   * Hugs road centerlines when both share a road segment,
    * or hugs an existing district boundary when both lie on the same district.
    */
   private buildEdgePath(a: DraftVertex, b: DraftVertex): {
@@ -404,32 +414,44 @@ export class ZoneDrawer {
     isDistrictHugging: boolean;
     sharedMeta?: SharedRoadEdge;
   } {
-    if (
-      a.roadSnap &&
-      b.roadSnap &&
-      a.roadSnap.segmentId === b.roadSnap.segmentId &&
-      a.roadSnap.side === b.roadSnap.side
-    ) {
-      const arc = this.roadGraph.sampleRoadEdgeArc(
-        a.roadSnap.segmentId,
-        a.roadSnap.t,
-        b.roadSnap.t,
-        a.roadSnap.side,
-        1.3,
-      );
-      if (arc.length >= 2) {
-        return {
-          points: arc,
-          isRoadHugging: true,
-          isDistrictHugging: false,
-          sharedMeta: {
-            segmentId: a.roadSnap.segmentId,
-            tStart: a.roadSnap.t,
-            tEnd: b.roadSnap.t,
-            side: a.roadSnap.side,
+    if (a.roadSnap && b.roadSnap) {
+      let bestSegId: string | null = null;
+      let bestTA = 0;
+      let bestTB = 0;
+      let bestScore = -Infinity;
+
+      for (const refA of a.roadSnap.onSegments) {
+        for (const refB of b.roadSnap.onSegments) {
+          if (refA.segmentId !== refB.segmentId) continue;
+          if (Math.abs(refA.t - refB.t) <= 1e-4) continue;
+          const seg = this.roadGraph.getSegmentById(refA.segmentId);
+          if (!seg) continue;
+          const score = (seg.districtId === null ? 1000 : 0) + seg.curve.getLength();
+          if (score > bestScore) {
+            bestScore = score;
+            bestSegId = refA.segmentId;
+            bestTA = refA.t;
+            bestTB = refB.t;
+          }
+        }
+      }
+
+      if (bestSegId) {
+        const arc = this.roadGraph.sampleRoadCenterArc(bestSegId, bestTA, bestTB, 1.3);
+        if (arc.length >= 2) {
+          return {
             points: arc,
-          },
-        };
+            isRoadHugging: true,
+            isDistrictHugging: false,
+            sharedMeta: {
+              segmentId: bestSegId,
+              tStart: bestTA,
+              tEnd: bestTB,
+              side: 1, // resolved accurately on polygon close
+              points: arc,
+            },
+          };
+        }
       }
     }
 
@@ -504,6 +526,32 @@ export class ZoneDrawer {
     if (!closed && verts.length > 0) {
       boundary.push(verts[verts.length - 1].point.clone());
     }
+
+    // Resolve true inward side (+1 or -1) for each shared road centerline edge
+    if (closed && boundary.length >= 3) {
+      const tmpP = new THREE.Vector3();
+      const tmpT = new THREE.Vector3();
+      for (const shared of sharedRoadEdges) {
+        const seg = this.roadGraph.getSegmentById(shared.segmentId);
+        if (!seg) continue;
+        const midT = THREE.MathUtils.clamp((shared.tStart + shared.tEnd) * 0.5, 0, 1);
+        seg.curve.getPointAt(midT, tmpP);
+        seg.curve.getTangentAt(midT, tmpT);
+        tmpT.y = 0;
+        if (tmpT.lengthSq() < 1e-6) continue;
+        tmpT.normalize();
+        const rightNormal = new THREE.Vector2(-tmpT.z, tmpT.x);
+        const center2D = new THREE.Vector2(tmpP.x, tmpP.z);
+        const probePlus = center2D.clone().addScaledVector(rightNormal, 0.65);
+        if (pointInPolygon(probePlus, boundary)) {
+          shared.side = 1;
+        } else {
+          const probeMinus = center2D.clone().addScaledVector(rightNormal, -0.65);
+          shared.side = pointInPolygon(probeMinus, boundary) ? -1 : 1;
+        }
+      }
+    }
+
     return { boundary, edgeSegments, sharedRoadEdges };
   }
 
@@ -514,19 +562,23 @@ export class ZoneDrawer {
     const existingPolys = this.callbacks.getExistingDistrictPolygons();
 
     // 1. Check candidate point isn't strictly inside an existing district (boundary points are allowed!)
-    if (!closing && this.isInsideAnyDistrict(candidate.point, existingPolys, 0.08)) {
+    if (!closing && this.isInsideAnyDistrict(candidate.point, existingPolys, 0.2)) {
       return '다른 구역 내부에는 찍을 수 없습니다';
     }
 
     if (this.vertices.length === 0) return null;
 
-    // 2. Check the new incoming edge doesn't cross any existing road
+    // 2. Check the new incoming edge doesn't cross any existing road centerline
     const prev = this.vertices[this.vertices.length - 1];
     const target = closing ? this.vertices[0] : candidate;
     const edge = this.buildEdgePath(prev, target);
 
-    if (!edge.isRoadHugging && !edge.isDistrictHugging && this.roadGraph.segmentCrossesRoad(prev.point, target.point)) {
-      return '기존 도로를 가로지를 수 없습니다 (도로 한쪽 편에 맞춰 그려주세요)';
+    if (
+      !edge.isRoadHugging &&
+      !edge.isDistrictHugging &&
+      this.roadGraph.segmentCrossesRoadCenterline(prev.point, target.point)
+    ) {
+      return '기존 도로를 가로지를 수 없습니다 (도로 중심선이나 교차점에 맞춰 그려주세요)';
     }
 
     // 3. Check polyline / closed polygon self-intersection & district overlap
@@ -549,7 +601,7 @@ export class ZoneDrawer {
       // Also ensure interior doesn't swallow a road segment
       for (const seg of this.roadGraph.segments) {
         for (let i = 0; i < seg.samples.length; i += 2) {
-          if (isPointStrictlyInsidePolygon(seg.samples[i].point, boundary, 0.15)) {
+          if (isPointStrictlyInsidePolygon(seg.samples[i].point, boundary, 0.48)) {
             return '기존 도로를 구역 안에 포함할 수 없습니다';
           }
         }
@@ -584,12 +636,17 @@ export class ZoneDrawer {
 
       // Update cursor indicator
       this.cursorRing.position.set(resolved.point.x, 0.2, resolved.point.y);
+      this.cursorRing.scale.setScalar(1.0);
       this.cursorRing.visible = true;
       const ringMat = this.cursorRing.material as THREE.MeshBasicMaterial;
       const barMat = this.cursorTangentBar.material as THREE.MeshBasicMaterial;
 
       if (this.hoverInvalidReason) {
         ringMat.color.setHex(0xdc4444);
+        this.cursorTangentBar.visible = false;
+      } else if (resolved.roadSnap?.isNode) {
+        ringMat.color.setHex(0xf59e0b);
+        this.cursorRing.scale.setScalar(1.28);
         this.cursorTangentBar.visible = false;
       } else if (resolved.roadSnap) {
         ringMat.color.setHex(0x2574d9);
@@ -622,14 +679,20 @@ export class ZoneDrawer {
       this.callbacks.onStatusHint?.('클릭하여 구역 확정하기', 'snap');
     } else if (resolved.roadSnap) {
       const prev = this.vertices[this.vertices.length - 1];
-      const willHug =
+      const willHug = Boolean(
         prev?.roadSnap &&
-        prev.roadSnap.segmentId === resolved.roadSnap.segmentId &&
-        prev.roadSnap.side === resolved.roadSnap.side;
+          prev.roadSnap.onSegments.some((sa) =>
+            resolved.roadSnap!.onSegments.some(
+              (sb) => sa.segmentId === sb.segmentId && Math.abs(sa.t - sb.t) > 1e-4,
+            ),
+          ),
+      );
       this.callbacks.onStatusHint?.(
         willHug
-          ? '도로 곡선을 따라 경계가 자동 연결됩니다 · 클릭하여 확정'
-          : '도로 가장자리에 스냅됨 · 같은 도로의 다른 지점을 클릭하면 곡선을 따라갑니다',
+          ? '도로 중심선을 따라 경계가 자동 연결됩니다 · 클릭하여 확정'
+          : resolved.roadSnap.isNode
+            ? '도로 교차점(꼭짓점)에 스냅됨 · 건너편 구역을 이으면 4거리 교차로가 됩니다'
+            : '도로 중심선에 스냅됨 · 같은 도로의 다른 지점을 클릭하면 중심선을 따라갑니다',
         'snap',
       );
     } else if (resolved.districtSnap) {
@@ -648,7 +711,7 @@ export class ZoneDrawer {
     } else {
       this.callbacks.onStatusHint?.(
         this.vertices.length === 0
-          ? '도로 가장자리나 기존 구역 경계에 커서를 대면 자동 스냅됩니다 · 클릭으로 시작'
+          ? '도로 교차점·중심선이나 기존 구역 경계에 커서를 대면 자동 스냅됩니다 · 클릭으로 시작'
           : `꼭짓점 ${this.vertices.length}개 · 계속 클릭하거나 시작점 클릭/Enter로 확정 (Backspace 되돌리기)`,
         'normal',
       );
@@ -727,11 +790,13 @@ export class ZoneDrawer {
       const mat =
         idx === 0
           ? this.startVertexMat
-          : v.roadSnap
-            ? this.snapVertexMat
-            : v.districtSnap
-              ? this.districtVertexMat
-              : this.freeVertexMat;
+          : v.roadSnap?.isNode
+            ? this.nodeVertexMat
+            : v.roadSnap
+              ? this.snapVertexMat
+              : v.districtSnap
+                ? this.districtVertexMat
+                : this.freeVertexMat;
       const pin = new THREE.Mesh(this.vertexGeo, mat);
       pin.position.set(v.point.x, 0.16, v.point.y);
       this.draftGroup.add(pin);

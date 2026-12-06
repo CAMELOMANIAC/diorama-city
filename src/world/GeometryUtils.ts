@@ -203,3 +203,185 @@ export function distToPolygonBoundary(pt: THREE.Vector2, poly: THREE.Vector2[]):
   return best;
 }
 
+/**
+ * Exact 2D intersection of closed segments [a, b] and [c, d].
+ * Returns null if segments are parallel/collinear or do not intersect within [-eps, 1 + eps].
+ */
+export function segmentIntersection2D(
+  a: THREE.Vector2,
+  b: THREE.Vector2,
+  c: THREE.Vector2,
+  d: THREE.Vector2,
+  eps = 1e-6,
+): { point: THREE.Vector2; t: number; u: number } | null {
+  const abx = b.x - a.x;
+  const aby = b.y - a.y;
+  const cdx = d.x - c.x;
+  const cdy = d.y - c.y;
+
+  const denom = abx * cdy - aby * cdx;
+  if (Math.abs(denom) < 1e-8) return null;
+
+  const acx = c.x - a.x;
+  const acy = c.y - a.y;
+  const t = (acx * cdy - acy * cdx) / denom;
+  const u = (acx * aby - acy * abx) / denom;
+
+  if (t < -eps || t > 1 + eps || u < -eps || u > 1 + eps) return null;
+
+  const clampedT = THREE.MathUtils.clamp(t, 0, 1);
+  const clampedU = THREE.MathUtils.clamp(u, 0, 1);
+  return {
+    point: new THREE.Vector2(a.x + abx * clampedT, a.y + aby * clampedT),
+    t: clampedT,
+    u: clampedU,
+  };
+}
+
+/**
+ * Intersects two infinite 2D lines: p1 + s * d1 and p2 + t * d2.
+ * Returns null if direction vectors are nearly parallel (|cross| < 1e-5).
+ */
+export function intersectLines2D(
+  p1: THREE.Vector2,
+  d1: THREE.Vector2,
+  p2: THREE.Vector2,
+  d2: THREE.Vector2,
+): { point: THREE.Vector2; s: number; t: number } | null {
+  const denom = d1.x * d2.y - d1.y * d2.x;
+  if (Math.abs(denom) < 1e-5) return null;
+
+  const dx = p2.x - p1.x;
+  const dy = p2.y - p1.y;
+  const s = (dx * d2.y - dy * d2.x) / denom;
+  const t = (dx * d1.y - dy * d1.x) / denom;
+
+  return {
+    point: new THREE.Vector2(p1.x + s * d1.x, p1.y + s * d1.y),
+    s,
+    t,
+  };
+}
+
+/**
+ * Clips straight segment [a, b] to the interior/boundary of `poly`, returning exact
+ * sub-segments [start, end] that lie inside `poly`.
+ */
+export function clipSegmentToPolygon(
+  a: THREE.Vector2,
+  b: THREE.Vector2,
+  poly: THREE.Vector2[],
+): [THREE.Vector2, THREE.Vector2][] {
+  if (poly.length < 3) return [];
+  const len = a.distanceTo(b);
+  if (len < 1e-5) return [];
+
+  const ts: number[] = [0, 1];
+  for (let i = 0; i < poly.length; i++) {
+    const p1 = poly[i];
+    const p2 = poly[(i + 1) % poly.length];
+    const hit = segmentIntersection2D(a, b, p1, p2, 1e-5);
+    if (hit) ts.push(hit.t);
+  }
+
+  ts.sort((x, y) => x - y);
+  const uniqueTs: number[] = [];
+  for (const t of ts) {
+    if (uniqueTs.length === 0 || t - uniqueTs[uniqueTs.length - 1] > 1e-5) {
+      uniqueTs.push(t);
+    }
+  }
+
+  const rawRuns: [number, number][] = [];
+  const mid = new THREE.Vector2();
+  for (let i = 0; i < uniqueTs.length - 1; i++) {
+    const t0 = uniqueTs[i];
+    const t1 = uniqueTs[i + 1];
+    if (t1 - t0 < 1e-5) continue;
+    mid.lerpVectors(a, b, (t0 + t1) * 0.5);
+    if (pointInPolygon(mid, poly)) {
+      if (rawRuns.length > 0 && Math.abs(rawRuns[rawRuns.length - 1][1] - t0) <= 1e-4) {
+        rawRuns[rawRuns.length - 1][1] = t1;
+      } else {
+        rawRuns.push([t0, t1]);
+      }
+    }
+  }
+
+  return rawRuns.map(([t0, t1]) => [
+    new THREE.Vector2().lerpVectors(a, b, t0),
+    new THREE.Vector2().lerpVectors(a, b, t1),
+  ]);
+}
+
+/**
+ * Computes an inward-offset polygon where each edge `i` can specify its own inset distance.
+ * Useful for keeping road-facing edges flush (inset = 0) while insetting open-land edges.
+ */
+export function insetPolygonPerEdge(
+  poly: THREE.Vector2[],
+  edgeInsets: number[],
+): THREE.Vector2[] {
+  const n = poly.length;
+  if (n < 3 || edgeInsets.length !== n) return poly.map((p) => p.clone());
+
+  const inwardSign = polygonSignedArea(poly) >= 0 ? 1 : -1;
+  const lines: {
+    origin: THREE.Vector2;
+    dir: THREE.Vector2;
+    inward: THREE.Vector2;
+    inset: number;
+  }[] = [];
+
+  for (let i = 0; i < n; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % n];
+    const dir = b.clone().sub(a);
+    const len = dir.length();
+    if (len < 1e-5) {
+      lines.push({
+        origin: a.clone(),
+        dir: new THREE.Vector2(1, 0),
+        inward: new THREE.Vector2(0, inwardSign),
+        inset: edgeInsets[i],
+      });
+      continue;
+    }
+    dir.divideScalar(len);
+    const inward = new THREE.Vector2(-dir.y * inwardSign, dir.x * inwardSign);
+    lines.push({
+      origin: a.clone().addScaledVector(inward, edgeInsets[i]),
+      dir,
+      inward,
+      inset: edgeInsets[i],
+    });
+  }
+
+  const out: THREE.Vector2[] = [];
+  for (let i = 0; i < n; i++) {
+    const prev = lines[(i - 1 + n) % n];
+    const curr = lines[i];
+    const dot = prev.dir.dot(curr.dir);
+
+    if (dot > 0.92 && Math.abs(prev.inset - curr.inset) < 0.25) {
+      const avgInward = prev.inward.clone().add(curr.inward);
+      if (avgInward.lengthSq() > 1e-6) avgInward.normalize();
+      else avgInward.copy(curr.inward);
+      out.push(poly[i].clone().addScaledVector(avgInward, (prev.inset + curr.inset) * 0.5));
+      continue;
+    }
+
+    const hit = intersectLines2D(prev.origin, prev.dir, curr.origin, curr.dir);
+    if (
+      hit &&
+      hit.point.distanceTo(poly[i]) < Math.max(curr.inset, prev.inset) * 2.5 + 1.5
+    ) {
+      out.push(hit.point);
+    } else {
+      const prevEnd = poly[i].clone().addScaledVector(prev.inward, prev.inset);
+      out.push(prevEnd.lerp(curr.origin, 0.5));
+    }
+  }
+  return out;
+}
+

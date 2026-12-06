@@ -257,12 +257,13 @@ export class DioramaWorld {
     const id = `district-${this.nextDistrictNum++}`;
     const visualGroup = new THREE.Group();
     const { boundary, sharedRoadEdges } = draft;
+    const padPoly = plan.padBoundary.length >= 3 ? plan.padBoundary : boundary;
 
-    // 1. Raised architectural diorama zone pad
+    // 1. Raised architectural diorama zone pad (inset cleanly inside road curbs)
     const shape = new THREE.Shape();
-    shape.moveTo(boundary[0].x, -boundary[0].y);
-    for (let i = 1; i < boundary.length; i++) {
-      shape.lineTo(boundary[i].x, -boundary[i].y);
+    shape.moveTo(padPoly[0].x, -padPoly[0].y);
+    for (let i = 1; i < padPoly.length; i++) {
+      shape.lineTo(padPoly[i].x, -padPoly[i].y);
     }
     shape.closePath();
 
@@ -283,7 +284,7 @@ export class DioramaWorld {
     visualGroup.add(padMesh);
 
     // 2. Crisp perimeter outline
-    const borderPts = boundary.map((p) => new THREE.Vector3(p.x, 0.058, p.y));
+    const borderPts = padPoly.map((p) => new THREE.Vector3(p.x, 0.058, p.y));
     borderPts.push(borderPts[0].clone());
     const borderLine = new THREE.Line(
       new THREE.BufferGeometry().setFromPoints(borderPts),

@@ -1,17 +1,29 @@
 import * as THREE from 'three';
 import { SharedRoadEdge } from '../tools/ZoneDrawer';
 import {
+  clipSegmentToPolygon,
   distToPolygonBoundary,
   distToSegment2D,
+  insetPolygonPerEdge,
   pointInPolygon,
   polygonSignedArea,
+  polylineSelfIntersects,
   projectPointToSegment2D,
   rayPolygonFirstHit,
-  segmentsProperlyIntersect,
+  segmentIntersection2D,
 } from './GeometryUtils';
 import { RoadGraph, RoadSegment } from './RoadGraph';
+import {
+  buildPlanarNetworkPreview,
+  ExternalRoadAttach,
+  PlanarEdge,
+  PlanarNode,
+  PlanarRoadNetwork,
+  PlannedRoundabout,
+  RoadTier,
+} from './RoadMeshBuilder';
 
-export type RoadPattern = 'grid' | 'organic' | 'culdesac' | 'radial';
+export type RoadPattern = 'grid' | 'organic' | 'radial';
 export type RoadDensity = 'sparse' | 'normal' | 'dense';
 export type OuterAvenueMode = 'auto' | 'on' | 'off';
 
@@ -21,56 +33,13 @@ export interface DistrictRoadOptions {
   outerAvenue: OuterAvenueMode;
 }
 
-export interface AccessSlot {
-  parentSegment: RoadSegment;
-  parentT: number;
-  side: 1 | -1;
-  roadCenterPt: THREE.Vector2;
-  roadEdgePt: THREE.Vector2;
-  tangent: THREE.Vector2;
-  inwardNormal: THREE.Vector2;
-  maxDepth: number;
-}
-
-export interface PlannedRoadSpec {
-  points: THREE.Vector2[];
-  kind: 'avenue' | 'access' | 'thin';
-  capStart: boolean;
-  capEnd: boolean;
-}
-
-export interface PlannedTJunction {
-  slot: AccessSlot;
-  branchWidth: number;
-  branchSidewalk: number;
-}
-
-export interface PlannedRoundabout {
-  center: THREE.Vector2;
-  outerRadius: number;
-  islandRadius: number;
-}
-
-export interface PlannedIntersection {
-  point: THREE.Vector2;
-  width: number;
-  yaw: number;
-}
-
-export interface PlannedCulDeSac {
-  center: THREE.Vector2;
-  radius: number;
-  kind: 'access' | 'thin';
-}
-
 export interface DistrictRoadPlan {
   options: DistrictRoadOptions;
-  tJunctions: PlannedTJunction[];
-  roads: PlannedRoadSpec[];
-  roundabouts: PlannedRoundabout[];
-  intersections: PlannedIntersection[];
-  culDeSacs: PlannedCulDeSac[];
+  network: PlanarRoadNetwork;
+  padBoundary: THREE.Vector2[];
   treeSpots: THREE.Vector2[];
+  entranceCount: number;
+  localRoadCount: number;
   outerAvenueCount: number;
   fallbackNote?: string;
 }
@@ -84,39 +53,29 @@ export interface DistrictRoadBuildResult {
   fallbackNote?: string;
 }
 
-// Road hierarchy:
-// 1. Starter arterial (2.60m)
-// 2. Outer perimeter avenue for large blocks (2.20m + 0.40m sidewalk = 1.50m half-width)
-// 3. T-junction access connector (1.85m + 0.38m sidewalk)
-// 4. Thin internal neighborhood street (1.15m + 0.24m sidewalk)
-const AVENUE_WIDTH = 2.2;
-const AVENUE_SIDEWALK = 0.4;
-const AVENUE_TOTAL_HALF = AVENUE_WIDTH * 0.5 + AVENUE_SIDEWALK; // 1.50m
+// Road hierarchy (unified base asphalt tone #53565f, differentiated by width + center dashes)
+const AVENUE_WIDTH = 2.15;
+const AVENUE_SIDEWALK = 0.38;
+const AVENUE_TOTAL_HALF = AVENUE_WIDTH * 0.5 + AVENUE_SIDEWALK; // 1.455m
 
-const ACCESS_WIDTH = 1.85;
-const ACCESS_SIDEWALK = 0.38;
-const THIN_WIDTH = 1.15;
-const THIN_SIDEWALK = 0.24;
-const FILLET_OFFSET = 0.65;
+const LOCAL_WIDTH = 1.2;
+const LOCAL_SIDEWALK = 0.24;
 
-const BOUNDARY_MARGIN = 2.35;
-const MIN_TJUNC_SPACING = 9.0;
+const OPEN_BOUNDARY_MARGIN = 1.9;
+const MIN_ENTRANCE_SPACING_LOCAL = 8.5;
+const MIN_ENTRANCE_SPACING_AVENUE = 6.5;
 
-// Outer avenue auto/manual size thresholds
-const AVENUE_AUTO_MIN_AREA = 400; // ~20m x 20m
-const AVENUE_AUTO_MIN_RADIUS = 7.0; // min width >= 14m
+const AVENUE_AUTO_MIN_AREA = 400;
+const AVENUE_AUTO_MIN_RADIUS = 7.0;
 const AVENUE_FORCED_MIN_AREA = 160;
-const AVENUE_FORCED_MIN_RADIUS = 5.0; // min width >= 10m
+const AVENUE_FORCED_MIN_RADIUS = 5.0;
 const AVENUE_MIN_CHAIN_LEN = 5.0;
 const AVENUE_NEARBY_ROAD_CLEARANCE = 2.5;
 
-const DENSITY_CONFIG: Record<
-  RoadDensity,
-  { spacingU: number; spacingV: number }
-> = {
-  sparse: { spacingU: 12.6, spacingV: 10.6 },
-  normal: { spacingU: 9.8, spacingV: 8.2 },
-  dense: { spacingU: 7.4, spacingV: 6.2 },
+const DENSITY_CONFIG: Record<RoadDensity, { spacingU: number; spacingV: number }> = {
+  sparse: { spacingU: 12.2, spacingV: 10.4 },
+  normal: { spacingU: 9.4, spacingV: 8.0 },
+  dense: { spacingU: 7.0, spacingV: 6.0 },
 };
 
 interface DistrictMetrics {
@@ -132,6 +91,26 @@ interface DistrictMetrics {
   uMax: number;
   vMin: number;
   vMax: number;
+  roadFacingEdges: boolean[];
+  roadFacingHalfWidths: number[];
+}
+
+interface CandidatePolyline {
+  points: THREE.Vector2[];
+  tier: RoadTier;
+  protectStart?: boolean;
+  protectEnd?: boolean;
+  startRoundaboutIdx?: number;
+}
+
+interface AtomicSegment {
+  a: THREE.Vector2;
+  b: THREE.Vector2;
+  tier: RoadTier;
+  protectA: boolean;
+  protectB: boolean;
+  roundaboutIdxA?: number;
+  roundaboutIdxB?: number;
 }
 
 function computePolygonCentroid(poly: THREE.Vector2[]): THREE.Vector2 {
@@ -153,10 +132,25 @@ function computePolygonCentroid(poly: THREE.Vector2[]): THREE.Vector2 {
   return c.divideScalar(3 * areaSum);
 }
 
-/**
- * Estimates the widest interior point (approximate pole of inaccessibility)
- * and builds a frontage-aligned local (u, v) frame for Option A generation.
- */
+function distToPolyline(pt: THREE.Vector2, polyline: THREE.Vector2[]): number {
+  let best = Infinity;
+  for (let i = 0; i < polyline.length - 1; i++) {
+    const d = distToSegment2D(pt, polyline[i], polyline[i + 1]);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+function isNearExistingRoundabout(
+  pt: THREE.Vector2,
+  roadGraph: RoadGraph,
+  extraPad = 2.2,
+): boolean {
+  return roadGraph.roundabouts.some(
+    (rb) => pt.distanceTo(rb.center) < rb.totalRadius + extraPad,
+  );
+}
+
 function analyzeDistrict(
   boundary: THREE.Vector2[],
   sharedRoadEdges: SharedRoadEdge[],
@@ -182,7 +176,7 @@ function analyzeDistrict(
     ? distToPolygonBoundary(centroid, boundary)
     : 0;
 
-  const gridN = 9;
+  const gridN = 11;
   const probe = new THREE.Vector2();
   for (let ix = 1; ix < gridN; ix++) {
     for (let iy = 1; iy < gridN; iy++) {
@@ -199,12 +193,11 @@ function analyzeDistrict(
     }
   }
 
-  // Primary orientation: align uAxis along the longest shared road frontage (or longest boundary edge)
   let uAxis = new THREE.Vector2(1, 0);
   let vAxis = new THREE.Vector2(0, 1);
   let frameOrigin = bestCenter.clone();
-
   let bestFrontageLen = 0;
+
   for (const edge of sharedRoadEdges) {
     const seg = roadGraph.getSegmentById(edge.segmentId);
     if (!seg) continue;
@@ -215,7 +208,7 @@ function analyzeDistrict(
       const evalPt = roadGraph.evaluateRoadEdgePoint(seg, midT, edge.side);
       uAxis = evalPt.tangent.clone().normalize();
       vAxis = evalPt.outwardNormal.clone().normalize();
-      frameOrigin = evalPt.edgePoint.clone();
+      frameOrigin = evalPt.centerPoint.clone();
     }
   }
 
@@ -251,6 +244,35 @@ function analyzeDistrict(
     vMax = Math.max(vMax, v);
   }
 
+  const roadFacingEdges: boolean[] = new Array(boundary.length).fill(false);
+  const roadFacingHalfWidths: number[] = new Array(boundary.length).fill(0);
+  for (let i = 0; i < boundary.length; i++) {
+    const a = boundary[i];
+    const b = boundary[(i + 1) % boundary.length];
+    const mid = a.clone().lerp(b, 0.5);
+    const onShared = sharedRoadEdges.find((se) => distToPolyline(mid, se.points) < 0.9);
+
+    let closestSegHalfW = 0;
+    let minCenterDist = Infinity;
+    for (const seg of roadGraph.segments) {
+      for (let k = 0; k < seg.samples.length - 1; k++) {
+        const d = distToSegment2D(mid, seg.samples[k].point, seg.samples[k + 1].point);
+        if (d < minCenterDist) {
+          minCenterDist = d;
+          closestSegHalfW = seg.totalHalfWidth;
+        }
+      }
+    }
+
+    const nearExisting =
+      !isNearExistingRoundabout(mid, roadGraph, 1.8) && minCenterDist < 1.25;
+    roadFacingEdges[i] = Boolean(onShared) || nearExisting;
+    if (roadFacingEdges[i]) {
+      const sharedSeg = onShared ? roadGraph.getSegmentById(onShared.segmentId) : undefined;
+      roadFacingHalfWidths[i] = sharedSeg?.totalHalfWidth ?? (closestSegHalfW || 1.75);
+    }
+  }
+
   return {
     area,
     signedArea,
@@ -264,283 +286,60 @@ function analyzeDistrict(
     uMax,
     vMin,
     vMax,
+    roadFacingEdges,
+    roadFacingHalfWidths,
   };
 }
 
-function getTJunctionRibbonStart(slot: AccessSlot): THREE.Vector2 {
-  const parentTotalHalf = slot.parentSegment.width * 0.5 + slot.parentSegment.sidewalkMargin;
-  const dist = parentTotalHalf + FILLET_OFFSET - 0.06;
-  return slot.roadCenterPt.clone().addScaledVector(slot.inwardNormal, dist);
-}
-
-function distToPolyline(pt: THREE.Vector2, polyline: THREE.Vector2[]): number {
-  let best = Infinity;
-  for (let i = 0; i < polyline.length - 1; i++) {
-    const d = distToSegment2D(pt, polyline[i], polyline[i + 1]);
-    if (d < best) best = d;
-  }
-  return best;
-}
-
-function closestPointOnPolylines(
-  pt: THREE.Vector2,
-  polylines: THREE.Vector2[][],
-): { point: THREE.Vector2; dist: number; tangent: THREE.Vector2 } | null {
-  let bestDist = Infinity;
-  let bestPt: THREE.Vector2 | null = null;
-  let bestTan: THREE.Vector2 | null = null;
-
-  for (const poly of polylines) {
-    for (let i = 0; i < poly.length - 1; i++) {
-      const a = poly[i];
-      const b = poly[i + 1];
-      const proj = projectPointToSegment2D(pt, a, b);
-      if (proj.dist < bestDist) {
-        bestDist = proj.dist;
-        bestPt = proj.point;
-        bestTan = b.clone().sub(a).normalize();
-      }
-    }
-  }
-  if (!bestPt || !bestTan) return null;
-  return { point: bestPt, dist: bestDist, tangent: bestTan };
-}
-
-function isNearRoundabout(pt: THREE.Vector2, roadGraph: RoadGraph, extraPad = 2.3): boolean {
-  return roadGraph.roundabouts.some(
-    (rb) => pt.distanceTo(rb.center) < rb.totalRadius + extraPad,
-  );
-}
-
-/**
- * Checks whether a candidate T-junction on a parent road is clear of roundabouts
- * and respects the minimum spacing between existing T-junctions.
- */
-function canPlaceTJunction(
-  roadCenterPt: THREE.Vector2,
-  roadEdgePt: THREE.Vector2,
-  existingTJunctions: PlannedTJunction[],
-  roadGraph: RoadGraph,
-  minSpacing = MIN_TJUNC_SPACING,
-): boolean {
-  if (isNearRoundabout(roadCenterPt, roadGraph, 2.3)) return false;
-  for (const tj of existingTJunctions) {
-    if (tj.slot.roadEdgePt.distanceTo(roadEdgePt) < minSpacing) return false;
-  }
-  return true;
-}
-
-/**
- * Evaluates a point near one of the district's sharedRoadEdges and returns an AccessSlot
- * if it cleanly lands on a parent road edge without hitting a roundabout.
- */
-function snapToSharedRoadEdge(
-  pt: THREE.Vector2,
-  sharedRoadEdges: SharedRoadEdge[],
-  boundary: THREE.Vector2[],
-  roadGraph: RoadGraph,
-  maxDist: number,
-): AccessSlot | null {
-  let bestSlot: AccessSlot | null = null;
-  let bestDist = maxDist;
-
-  for (const shared of sharedRoadEdges) {
-    const parentSeg = roadGraph.getSegmentById(shared.segmentId);
-    if (!parentSeg) continue;
-
-    // Quick reject via polyline distance
-    if (distToPolyline(pt, shared.points) > maxDist + 2.0) continue;
-
-    const tMin = Math.min(shared.tStart, shared.tEnd);
-    const tMax = Math.max(shared.tStart, shared.tEnd);
-    const totalLen = parentSeg.curve.getLength();
-    const steps = Math.max(8, Math.ceil(((tMax - tMin) * totalLen) / 1.2));
-
-    let localBestT = tMin;
-    let localBestD = Infinity;
-    for (let i = 0; i <= steps; i++) {
-      const t = THREE.MathUtils.lerp(tMin, tMax, i / steps);
-      const evalPt = roadGraph.evaluateRoadEdgePoint(parentSeg, t, shared.side);
-      const d = evalPt.edgePoint.distanceTo(pt);
-      if (d < localBestD) {
-        localBestD = d;
-        localBestT = t;
-      }
-    }
-
-    // Keep slight setback from exact frontage corners unless it's very close
-    if (localBestD < bestDist) {
-      const evalPt = roadGraph.evaluateRoadEdgePoint(parentSeg, localBestT, shared.side);
-      const probeIn = evalPt.edgePoint.clone().addScaledVector(evalPt.outwardNormal, 0.55);
-      if (!pointInPolygon(probeIn, boundary)) continue;
-      const hitDist = rayPolygonFirstHit(evalPt.edgePoint, evalPt.outwardNormal, boundary, 0.45);
-      if (hitDist === null || hitDist < 3.5) continue;
-
-      bestDist = localBestD;
-      bestSlot = {
-        parentSegment: parentSeg,
-        parentT: localBestT,
-        side: shared.side,
-        roadCenterPt: evalPt.centerPoint,
-        roadEdgePt: evalPt.edgePoint,
-        tangent: evalPt.tangent,
-        inwardNormal: evalPt.outwardNormal,
-        maxDepth: hitDist,
-      };
-    }
-  }
-
-  return bestSlot;
-}
-
-/**
- * Adds corner-anchoring points along a polyline so CatmullRomCurve3 produces crisp
- * straight edges with smooth rounded corners instead of bowing outward past the boundary.
- */
-function anchorPolylineCorners(pts: THREE.Vector2[], cornerInset = 1.6): THREE.Vector2[] {
-  if (pts.length <= 2) return pts;
-  const out: THREE.Vector2[] = [pts[0].clone()];
-
-  for (let i = 1; i < pts.length - 1; i++) {
-    const prev = pts[i - 1];
-    const curr = pts[i];
-    const next = pts[i + 1];
-
-    const dPrev = curr.distanceTo(prev);
-    const dNext = curr.distanceTo(next);
-
-    // Mid-segment anchor on long incoming straight edge to prevent spline bowing
-    if (dPrev > cornerInset * 3.5) {
-      out.push(prev.clone().lerp(curr, 0.5));
-    }
-
-    if (dPrev > cornerInset * 1.4) {
-      out.push(curr.clone().lerp(prev, cornerInset / dPrev));
-    }
-    out.push(curr.clone());
-    if (dNext > cornerInset * 1.4) {
-      out.push(curr.clone().lerp(next, cornerInset / dNext));
-    }
-  }
-
-  const lastPrev = pts[pts.length - 2];
-  const last = pts[pts.length - 1];
-  if (last.distanceTo(lastPrev) > cornerInset * 3.5) {
-    out.push(lastPrev.clone().lerp(last, 0.5));
-  }
-  out.push(last.clone());
-
-  // Deduplicate very close points
-  const clean: THREE.Vector2[] = [];
-  for (const p of out) {
-    if (clean.length === 0 || clean[clean.length - 1].distanceTo(p) >= 0.35) {
-      clean.push(p);
-    }
-  }
-  return clean;
-}
-
-/**
- * Advances an outer avenue endpoint inward along its edge direction until it is
- * safely clear of existing roads/roundabouts (used when a T-junction cannot be placed).
- */
-function pullEndpointClearOfRoads(
-  endPt: THREE.Vector2,
-  towardPt: THREE.Vector2,
-  boundary: THREE.Vector2[],
-  roadGraph: RoadGraph,
-): THREE.Vector2 | null {
-  const segLen = endPt.distanceTo(towardPt);
-  if (segLen < 1.0) return null;
-  const steps = Math.max(4, Math.ceil(segLen / 0.7));
-  const probe = new THREE.Vector2();
-  for (let i = 0; i <= steps; i++) {
-    probe.lerpVectors(endPt, towardPt, i / steps);
-    if (
-      pointInPolygon(probe, boundary) &&
-      roadGraph.getMinDistanceToAnyRoad(probe) >= 1.5 &&
-      !isNearRoundabout(probe, roadGraph, 1.8)
-    ) {
-      return probe.clone();
-    }
-  }
-  return null;
-}
-
 // ---------------------------------------------------------------------------
-// Outer Perimeter Avenue Generator (for Large Districts)
+// Stage 2: Outer Perimeter Avenue Candidates
 // ---------------------------------------------------------------------------
-function planOuterAvenue(
+function buildOuterAvenuePolylines(
   boundary: THREE.Vector2[],
-  sharedRoadEdges: SharedRoadEdge[],
   metrics: DistrictMetrics,
   mode: OuterAvenueMode,
   roadGraph: RoadGraph,
-  plan: DistrictRoadPlan,
-): THREE.Vector2[][] {
-  if (mode === 'off') return [];
+): { polylines: THREE.Vector2[][]; edgeHasAvenue: boolean[]; fallbackNote?: string } {
+  const n = boundary.length;
+  const edgeHasAvenue = new Array<boolean>(n).fill(false);
+  if (mode === 'off' || n < 3) return { polylines: [], edgeHasAvenue };
 
   if (mode === 'auto') {
     if (metrics.area < AVENUE_AUTO_MIN_AREA || metrics.maxInscribedRadius < AVENUE_AUTO_MIN_RADIUS) {
-      return [];
+      return { polylines: [], edgeHasAvenue };
     }
   } else {
-    // mode === 'on'
     if (
       metrics.area < AVENUE_FORCED_MIN_AREA ||
       metrics.maxInscribedRadius < AVENUE_FORCED_MIN_RADIUS
     ) {
-      plan.fallbackNote = '구역 폭이 너무 좁아 외곽 대로를 생략했습니다 (최소 폭 10m 필요)';
-      return [];
+      return {
+        polylines: [],
+        edgeHasAvenue,
+        fallbackNote: '구역 폭이 너무 좁아 외곽 대로를 생략했습니다 (최소 폭 10m 필요)',
+      };
     }
   }
 
-  const n = boundary.length;
-  if (n < 3) return [];
-
-  const inwardSign = metrics.signedArea >= 0 ? 1 : -1;
-
-  // 1. Classify each boundary edge as eligible for an outer avenue
-  const edgeEligible: boolean[] = new Array(n).fill(false);
-  const edgeNormals: THREE.Vector2[] = new Array(n);
+  const edgeEligible = new Array<boolean>(n).fill(false);
 
   for (let i = 0; i < n; i++) {
     const a = boundary[i];
     const b = boundary[(i + 1) % n];
-    const vec = b.clone().sub(a);
-    const len = vec.length();
-    if (len < 0.2) {
-      edgeNormals[i] = new THREE.Vector2(0, 1);
-      continue;
-    }
-    const dir = vec.clone().divideScalar(len);
-    const normal = new THREE.Vector2(-dir.y * inwardSign, dir.x * inwardSign);
-    edgeNormals[i] = normal;
+    const len = a.distanceTo(b);
+    if (len < 0.2) continue;
+
+    if (metrics.roadFacingEdges[i]) continue;
 
     const mid = a.clone().lerp(b, 0.5);
-
-    // Exclude edges along existing sharedRoadEdges
-    const onSharedRoad = sharedRoadEdges.some((se) => distToPolyline(mid, se.points) < 1.35);
-    if (onSharedRoad) continue;
-
-    // Exclude edges where another road already runs parallel nearby (prevents double roads)
     if (roadGraph.getMinDistanceToAnyRoad(mid) < AVENUE_NEARBY_ROAD_CLEARANCE) continue;
-
-    // Exclude edges whose midpoint encroaches on a roundabout
-    if (isNearRoundabout(mid, roadGraph, 2.5)) continue;
-
-    // Exclude if offset midpoint isn't cleanly inside polygon
-    const offsetMid = mid.clone().addScaledVector(normal, AVENUE_TOTAL_HALF);
-    if (!pointInPolygon(offsetMid, boundary)) continue;
-    if (roadGraph.getMinDistanceToAnyRoad(offsetMid) < 1.6) continue;
+    if (isNearExistingRoundabout(mid, roadGraph, 2.5)) continue;
 
     edgeEligible[i] = true;
   }
 
-  // 2. Group consecutive eligible edges into contiguous chains
   const chains: number[][] = [];
   const allEligible = edgeEligible.every(Boolean);
-
   if (allEligible) {
     chains.push(Array.from({ length: n }, (_, i) => i));
   } else {
@@ -558,8 +357,8 @@ function planOuterAvenue(
     if (current.length > 0) chains.push(current);
   }
 
-  const avenuePolylines: THREE.Vector2[][] = [];
-
+  // Place outer perimeter avenues directly on the open boundary centerlines
+  const polylines: THREE.Vector2[][] = [];
   for (const chain of chains) {
     let chainLen = 0;
     for (const eIdx of chain) {
@@ -567,307 +366,752 @@ function planOuterAvenue(
     }
     if (chainLen < AVENUE_MIN_CHAIN_LEN) continue;
 
-    // Build raw inward-offset vertices (do NOT drop start/end endpoints near the parent road!)
-    const rawOffsetPts: THREE.Vector2[] = [];
-    const pushRawPt = (p: THREE.Vector2): void => {
-      if (rawOffsetPts.length === 0 || rawOffsetPts[rawOffsetPts.length - 1].distanceTo(p) >= 0.45) {
-        rawOffsetPts.push(p);
+    const rawPts: THREE.Vector2[] = [];
+    const pushPt = (p: THREE.Vector2): void => {
+      if (rawPts.length === 0 || rawPts[rawPts.length - 1].distanceTo(p) >= 0.35) {
+        rawPts.push(p.clone());
       }
     };
 
     for (let k = 0; k < chain.length; k++) {
       const eIdx = chain[k];
-      const a = boundary[eIdx];
-      const b = boundary[(eIdx + 1) % n];
-      const nCur = edgeNormals[eIdx];
-
-      if (k === 0) {
-        pushRawPt(a.clone().addScaledVector(nCur, AVENUE_TOTAL_HALF));
-      }
-
-      if (k < chain.length - 1) {
-        const nextIdx = chain[k + 1];
-        const nNext = edgeNormals[nextIdx];
-        const bisector = nCur.clone().add(nNext);
-        const dotN = nCur.dot(nNext);
-
-        if (bisector.lengthSq() < 1e-4 || dotN < -0.5) {
-          // Acute corner (< 60 deg): bevel cleanly
-          pushRawPt(b.clone().addScaledVector(nCur, AVENUE_TOTAL_HALF));
-          pushRawPt(b.clone().addScaledVector(nNext, AVENUE_TOTAL_HALF));
-        } else {
-          bisector.normalize();
-          const denom = Math.max(0.5, bisector.dot(nCur));
-          const miterDist = Math.min(AVENUE_TOTAL_HALF / denom, AVENUE_TOTAL_HALF * 1.45);
-          const miterPt = b.clone().addScaledVector(bisector, miterDist);
-          if (pointInPolygon(miterPt, boundary)) {
-            pushRawPt(miterPt);
-          } else {
-            pushRawPt(b.clone().addScaledVector(nCur, AVENUE_TOTAL_HALF));
-            pushRawPt(b.clone().addScaledVector(nNext, AVENUE_TOTAL_HALF));
-          }
-        }
-      } else {
-        pushRawPt(b.clone().addScaledVector(nCur, AVENUE_TOTAL_HALF));
-      }
+      if (k === 0) pushPt(boundary[eIdx]);
+      pushPt(boundary[(eIdx + 1) % n]);
     }
 
-    if (rawOffsetPts.length < 2) continue;
-
-    // Resolve start & end endpoints: connect to parent road via T-junction if adjacent, else pull clear
-    let capStart = true;
-    let capEnd = true;
-
-    if (!allEligible) {
-      const startPt = rawOffsetPts[0];
-      const startNext = rawOffsetPts[1];
-      const startSlot =
-        sharedRoadEdges.length > 0
-          ? snapToSharedRoadEdge(startPt, sharedRoadEdges, boundary, roadGraph, AVENUE_TOTAL_HALF + 2.6)
-          : null;
-
-      if (
-        startSlot &&
-        canPlaceTJunction(startSlot.roadCenterPt, startSlot.roadEdgePt, plan.tJunctions, roadGraph, 6.5)
-      ) {
-        const ribbonStart = getTJunctionRibbonStart(startSlot);
-        plan.tJunctions.push({
-          slot: startSlot,
-          branchWidth: AVENUE_WIDTH,
-          branchSidewalk: AVENUE_SIDEWALK,
-        });
-        rawOffsetPts[0] = ribbonStart;
-        capStart = false;
-      } else {
-        const cleared = pullEndpointClearOfRoads(startPt, startNext, boundary, roadGraph);
-        if (cleared) rawOffsetPts[0] = cleared;
-      }
-
-      const lastIdx = rawOffsetPts.length - 1;
-      const endPt = rawOffsetPts[lastIdx];
-      const endPrev = rawOffsetPts[lastIdx - 1];
-      const endSlot =
-        sharedRoadEdges.length > 0
-          ? snapToSharedRoadEdge(endPt, sharedRoadEdges, boundary, roadGraph, AVENUE_TOTAL_HALF + 2.6)
-          : null;
-
-      if (
-        endSlot &&
-        canPlaceTJunction(endSlot.roadCenterPt, endSlot.roadEdgePt, plan.tJunctions, roadGraph, 6.5)
-      ) {
-        const ribbonEnd = getTJunctionRibbonStart(endSlot);
-        plan.tJunctions.push({
-          slot: endSlot,
-          branchWidth: AVENUE_WIDTH,
-          branchSidewalk: AVENUE_SIDEWALK,
-        });
-        rawOffsetPts[lastIdx] = ribbonEnd;
-        capEnd = false;
-      } else {
-        const cleared = pullEndpointClearOfRoads(endPt, endPrev, boundary, roadGraph);
-        if (cleared) rawOffsetPts[lastIdx] = cleared;
-      }
-    } else if (rawOffsetPts.length >= 3) {
-      rawOffsetPts.push(rawOffsetPts[0].clone());
-      capStart = false;
-      capEnd = false;
+    if (rawPts.length < 2) continue;
+    if (allEligible && rawPts.length >= 3) {
+      rawPts.push(rawPts[0].clone());
     }
 
-    // Verify usable length
-    let finalLen = 0;
-    for (let i = 0; i < rawOffsetPts.length - 1; i++) {
-      finalLen += rawOffsetPts[i].distanceTo(rawOffsetPts[i + 1]);
-    }
-    if (finalLen < AVENUE_MIN_CHAIN_LEN) continue;
-
-    // Add corner anchor points so CatmullRomCurve3 hugs straight edges & corners crisply
-    const finalPts = anchorPolylineCorners(rawOffsetPts, 1.6);
-
-    plan.roads.push({
-      points: finalPts,
-      kind: 'avenue',
-      capStart,
-      capEnd,
-    });
-    avenuePolylines.push(finalPts);
+    for (const eIdx of chain) edgeHasAvenue[eIdx] = true;
+    polylines.push(rawPts);
   }
 
-  return avenuePolylines;
+  return { polylines, edgeHasAvenue };
 }
 
 // ---------------------------------------------------------------------------
-// Option A Core Helpers: Interior Clipping + Auto-Extension to Existing Roads
+// Stage 3: Pattern Candidate Generation (Overshoot)
 // ---------------------------------------------------------------------------
-
-/**
- * Clips a polyline to the buildable interior of `boundary`, respecting outer margin,
- * existing roads, roundabouts, and any planned outer avenues.
- */
-function clipPolylineToInterior(
-  pts: THREE.Vector2[],
+function buildOpenLoopInsetPolyline(
   boundary: THREE.Vector2[],
-  margin: number,
-  roadGraph: RoadGraph,
-  outerAvenues: THREE.Vector2[][],
-  minRunLen = 3.0,
-): THREE.Vector2[][] {
-  // Resample input polyline densely (~0.55m steps)
-  const dense: THREE.Vector2[] = [];
-  for (let i = 0; i < pts.length - 1; i++) {
-    const a = pts[i];
-    const b = pts[i + 1];
-    const len = a.distanceTo(b);
-    const steps = Math.max(1, Math.ceil(len / 0.55));
-    for (let s = 0; s < steps; s++) {
-      dense.push(a.clone().lerp(b, s / steps));
+  metrics: DistrictMetrics,
+  insetDist: number,
+): THREE.Vector2[] | null {
+  const n = boundary.length;
+  if (n < 3) return null;
+  const inwardSign = metrics.signedArea >= 0 ? 1 : -1;
+  const pts: THREE.Vector2[] = [];
+
+  for (let i = 0; i < n; i++) {
+    const a = boundary[i];
+    const b = boundary[(i + 1) % n];
+    const dir = b.clone().sub(a);
+    const len = dir.length();
+    if (len < 0.5) continue;
+    dir.divideScalar(len);
+    const normal = new THREE.Vector2(-dir.y * inwardSign, dir.x * inwardSign);
+    const pA = a.clone().addScaledVector(normal, insetDist);
+    const pB = b.clone().addScaledVector(normal, insetDist);
+    const mid = pA.clone().lerp(pB, 0.5);
+    if (pointInPolygon(mid, boundary)) {
+      if (pts.length === 0 || pts[pts.length - 1].distanceTo(pA) > 0.3) pts.push(pA);
+      pts.push(pB);
     }
   }
-  if (pts.length > 0) dense.push(pts[pts.length - 1].clone());
 
-  const isInsideCore = (p: THREE.Vector2): boolean => {
-    if (!pointInPolygon(p, boundary)) return false;
-    if (distToPolygonBoundary(p, boundary) < margin) return false;
-    if (roadGraph.getMinDistanceToAnyRoad(p) < 1.35) return false;
-    for (const av of outerAvenues) {
-      if (distToPolyline(p, av) < AVENUE_TOTAL_HALF + 0.35) return false;
+  if (pts.length < 3) return null;
+  if (pts[0].distanceTo(pts[pts.length - 1]) > 0.4) {
+    pts.push(pts[0].clone());
+  }
+  return pts;
+}
+
+function generatePatternCandidates(
+  pattern: RoadPattern,
+  boundary: THREE.Vector2[],
+  metrics: DistrictMetrics,
+  cfg: { spacingU: number; spacingV: number },
+  roadGraph: RoadGraph,
+  outerAvenues: THREE.Vector2[][],
+): {
+  candidates: CandidatePolyline[];
+  roundabouts: PlannedRoundabout[];
+  fallbackNote?: string;
+} {
+  const candidates: CandidatePolyline[] = [];
+  const roundabouts: PlannedRoundabout[] = [];
+  let fallbackNote: string | undefined;
+
+  for (const av of outerAvenues) {
+    candidates.push({ points: av, tier: 'avenue' });
+  }
+
+  let effectivePattern = pattern;
+  if (effectivePattern === 'radial') {
+    if (
+      !pointInPolygon(metrics.bestCenter, boundary) ||
+      metrics.maxInscribedRadius < 5.6 ||
+      roadGraph.getMinDistanceToAnyRoad(metrics.bestCenter) < 4.5
+    ) {
+      effectivePattern = 'organic';
+      fallbackNote = '구역 폭이 로터리에 비해 좁아 곡선형으로 자동 전환되었습니다';
+    }
+  }
+
+  const { uAxis, vAxis, frameOrigin, uMin, uMax, vMin, vMax } = metrics;
+  const toWorld = (u: number, v: number): THREE.Vector2 =>
+    frameOrigin.clone().addScaledVector(uAxis, u).addScaledVector(vAxis, v);
+
+  const uCenter = (uMin + uMax) * 0.5;
+  const vCenter = (vMin + vMax) * 0.5;
+
+  if (effectivePattern === 'grid') {
+    const uHalf = Math.ceil((uMax - uMin) / (2 * cfg.spacingU)) + 1;
+    for (let k = -uHalf; k <= uHalf; k++) {
+      const u = uCenter + k * cfg.spacingU;
+      if (u <= uMin + 1.4 || u >= uMax - 1.4) continue;
+      candidates.push({
+        points: [toWorld(u, vMin - 2.0), toWorld(u, vMax + 2.0)],
+        tier: 'local',
+      });
+    }
+
+    const vHalf = Math.ceil((vMax - vMin) / (2 * cfg.spacingV)) + 1;
+    for (let m = -vHalf; m <= vHalf; m++) {
+      const v = vCenter + m * cfg.spacingV;
+      if (v <= vMin + 1.4 || v >= vMax - 1.4) continue;
+      candidates.push({
+        points: [toWorld(uMin - 2.0, v), toWorld(uMax + 2.0, v)],
+        tier: 'local',
+      });
+    }
+  } else if (effectivePattern === 'organic') {
+    const waveAmp = Math.min(2.1, cfg.spacingU * 0.22);
+    const waveFreq = (Math.PI * 2) / Math.max(18, cfg.spacingV * 2.6);
+
+    const uHalf = Math.ceil((uMax - uMin) / (2 * cfg.spacingU)) + 1;
+    for (let k = -uHalf; k <= uHalf; k++) {
+      const baseU = uCenter + k * cfg.spacingU;
+      if (baseU <= uMin + 1.4 || baseU >= uMax - 1.4) continue;
+      const pts: THREE.Vector2[] = [];
+      const sampleN = Math.max(8, Math.ceil((vMax - vMin + 4) / 2.1));
+      for (let s = 0; s <= sampleN; s++) {
+        const v = THREE.MathUtils.lerp(vMin - 2.0, vMax + 2.0, s / sampleN);
+        const u = baseU + Math.sin((v - vCenter) * waveFreq + k * 0.9) * waveAmp;
+        pts.push(toWorld(u, v));
+      }
+      candidates.push({ points: pts, tier: 'local' });
+    }
+
+    const vHalf = Math.ceil((vMax - vMin) / (2 * cfg.spacingV)) + 1;
+    for (let m = -vHalf; m <= vHalf; m++) {
+      const baseV = vCenter + m * cfg.spacingV;
+      if (baseV <= vMin + 1.5 || baseV >= vMax - 1.5) continue;
+      const pts: THREE.Vector2[] = [];
+      const sampleN = Math.max(8, Math.ceil((uMax - uMin + 4) / 2.1));
+      for (let s = 0; s <= sampleN; s++) {
+        const u = THREE.MathUtils.lerp(uMin - 2.0, uMax + 2.0, s / sampleN);
+        const v = baseV + Math.sin((u - uCenter) * waveFreq + m * 1.1) * (waveAmp * 0.8);
+        pts.push(toWorld(u, v));
+      }
+      candidates.push({ points: pts, tier: 'local' });
+    }
+
+    // Integrated perimeter circulation loop on compact/non-avenue organic districts
+    if (outerAvenues.length === 0 && metrics.maxInscribedRadius >= 4.4) {
+      const loop = buildOpenLoopInsetPolyline(boundary, metrics, 2.35);
+      if (loop) {
+        candidates.push({ points: loop, tier: 'local' });
+      }
+    }
+  } else if (effectivePattern === 'radial') {
+    const center = metrics.bestCenter;
+    const clearance = metrics.maxInscribedRadius;
+    const outerR = THREE.MathUtils.clamp(clearance * 0.24, 2.0, 2.55);
+    const islandR = outerR * 0.46;
+
+    roundabouts.push({
+      center: center.clone(),
+      outerRadius: outerR,
+      islandRadius: islandR,
+    });
+
+    const spokeCount = clearance >= 8.8 ? 6 : 4;
+    const baseAngle = Math.atan2(-vAxis.y, -vAxis.x);
+    const maxRayReach = Math.max(uMax - uMin, vMax - vMin) + 4.0;
+
+    for (let i = 0; i < spokeCount; i++) {
+      const ang = baseAngle + (i / spokeCount) * Math.PI * 2;
+      const dir = new THREE.Vector2(Math.cos(ang), Math.sin(ang));
+      const hit = rayPolygonFirstHit(center, dir, boundary, outerR);
+      if (hit === null || hit < outerR + 2.4) continue;
+
+      const spokeStart = center.clone().addScaledVector(dir, outerR - 0.12);
+      const spokeFar = center.clone().addScaledVector(dir, Math.min(maxRayReach, hit + 1.5));
+      candidates.push({
+        points: [spokeStart, spokeFar],
+        tier: 'local',
+        protectStart: true,
+        startRoundaboutIdx: 0,
+      });
+    }
+
+    // Add concentric ring road so radial spokes form closed blocks
+    if (clearance >= 6.2) {
+      const ringR = Math.min(clearance - 2.1, Math.max(outerR + 3.2, clearance * 0.58));
+      if (ringR >= outerR + 2.8) {
+        const ringSteps = 20;
+        const ringPts: THREE.Vector2[] = [];
+        for (let s = 0; s <= ringSteps; s++) {
+          const ang = baseAngle + (s / ringSteps) * Math.PI * 2;
+          ringPts.push(
+            new THREE.Vector2(center.x + Math.cos(ang) * ringR, center.y + Math.sin(ang) * ringR),
+          );
+        }
+        candidates.push({ points: ringPts, tier: 'local' });
+      }
+    }
+  }
+
+  return { candidates, roundabouts, fallbackNote };
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4: Clipping, Planarization & Vertex Welding
+// ---------------------------------------------------------------------------
+function clipAtomicSegmentToBuildable(
+  a: THREE.Vector2,
+  b: THREE.Vector2,
+  tier: RoadTier,
+  protectA: boolean,
+  protectB: boolean,
+  roundaboutIdxA: number | undefined,
+  roundaboutIdxB: number | undefined,
+  boundary: THREE.Vector2[],
+  metrics: DistrictMetrics,
+  edgeHasAvenue: boolean[],
+  roadGraph: RoadGraph,
+  ownRoundabouts: PlannedRoundabout[],
+): AtomicSegment[] {
+  // Outer avenues already sit directly on open boundary centerlines
+  const polyRuns: [THREE.Vector2, THREE.Vector2][] =
+    tier === 'avenue' ? [[a.clone(), b.clone()]] : clipSegmentToPolygon(a, b, boundary);
+  const out: AtomicSegment[] = [];
+
+  const edgeDirs: THREE.Vector2[] = [];
+  for (let i = 0; i < boundary.length; i++) {
+    const d = boundary[(i + 1) % boundary.length].clone().sub(boundary[i]);
+    if (d.lengthSq() > 1e-6) d.normalize();
+    else d.set(1, 0);
+    edgeDirs.push(d);
+  }
+
+  const segDir = b.clone().sub(a);
+  if (segDir.lengthSq() > 1e-6) segDir.normalize();
+  else segDir.set(1, 0);
+
+  const isPointBuildable = (p: THREE.Vector2): boolean => {
+    for (const rb of roadGraph.roundabouts) {
+      if (p.distanceTo(rb.center) < rb.totalRadius + 1.35) return false;
+    }
+    for (const rb of ownRoundabouts) {
+      if (p.distanceTo(rb.center) < rb.outerRadius - 0.18) return false;
+    }
+
+    if (tier === 'avenue') {
+      return true;
+    }
+
+    let minRoadFacingDist = Infinity;
+    for (let i = 0; i < boundary.length; i++) {
+      const d = distToSegment2D(p, boundary[i], boundary[(i + 1) % boundary.length]);
+      const isParallel = Math.abs(segDir.dot(edgeDirs[i])) > 0.78;
+
+      if (metrics.roadFacingEdges[i]) {
+        minRoadFacingDist = Math.min(minRoadFacingDist, d);
+        const shoulder = (metrics.roadFacingHalfWidths[i] || 1.75) + 0.55;
+        if (isParallel && d < shoulder) return false;
+      } else if (edgeHasAvenue[i]) {
+        const shoulder = AVENUE_TOTAL_HALF + 0.45;
+        if (isParallel && d < shoulder) return false;
+      } else {
+        if (d < OPEN_BOUNDARY_MARGIN) return false;
+      }
+    }
+
+    // Allow transverse internal roads to reach road-facing centerlines; stay clear of other corridors
+    if (minRoadFacingDist > 2.4) {
+      if (roadGraph.isPointInsideRoadCorridor(p, 0.25)) return false;
     }
     return true;
   };
 
-  const runs: THREE.Vector2[][] = [];
-  let current: THREE.Vector2[] = [];
+  for (const [ra, rb] of polyRuns) {
+    const len = ra.distanceTo(rb);
+    if (len < 0.8) continue;
 
-  for (const p of dense) {
-    if (isInsideCore(p)) {
-      current.push(p);
-    } else if (current.length > 0) {
-      runs.push(current);
-      current = [];
+    // Preserve exact endpoint flags if they remained close to original endpoints
+    const keepProtA = protectA && ra.distanceTo(a) < 0.25;
+    const keepProtB = protectB && rb.distanceTo(b) < 0.25;
+
+    const steps = Math.max(4, Math.ceil(len / 0.42));
+    const runs: [number, number][] = [];
+    let activeStart = -1;
+    const probe = new THREE.Vector2();
+
+    for (let s = 0; s <= steps; s++) {
+      const u = s / steps;
+      probe.lerpVectors(ra, rb, u);
+      const ok =
+        (s === 0 && keepProtA) || (s === steps && keepProtB) || isPointBuildable(probe);
+      if (ok) {
+        if (activeStart < 0) activeStart = u;
+      } else if (activeStart >= 0) {
+        const prevU = Math.max(0, (s - 1) / steps);
+        if (prevU - activeStart > 1e-4) runs.push([activeStart, prevU]);
+        activeStart = -1;
+      }
+    }
+    if (activeStart >= 0) {
+      if (1 - activeStart > 1e-4) runs.push([activeStart, 1]);
+    }
+
+    for (const [u0, u1] of runs) {
+      const p0 = new THREE.Vector2().lerpVectors(ra, rb, u0);
+      const p1 = new THREE.Vector2().lerpVectors(ra, rb, u1);
+      if (p0.distanceTo(p1) < 0.7) continue;
+      out.push({
+        a: p0,
+        b: p1,
+        tier,
+        protectA: keepProtA && u0 < 0.01,
+        protectB: keepProtB && u1 > 0.99,
+        roundaboutIdxA: keepProtA && u0 < 0.01 ? roundaboutIdxA : undefined,
+        roundaboutIdxB: keepProtB && u1 > 0.99 ? roundaboutIdxB : undefined,
+      });
     }
   }
-  if (current.length > 0) runs.push(current);
 
-  // Simplify each valid run (keep endpoints + gentle curve samples) and filter short fragments
-  const result: THREE.Vector2[][] = [];
-  for (const run of runs) {
-    if (run.length < 2) continue;
-    let len = 0;
-    for (let i = 0; i < run.length - 1; i++) len += run[i].distanceTo(run[i + 1]);
-    if (len < minRunLen) continue;
+  return out;
+}
 
-    if (pts.length === 2) {
-      // Straight line: keep crisp [start, end]
-      result.push([run[0], run[run.length - 1]]);
-    } else {
-      // Curved polyline: downsample to ~1.8m control spacing
-      const simplified: THREE.Vector2[] = [run[0]];
-      for (let i = 1; i < run.length - 1; i++) {
-        if (simplified[simplified.length - 1].distanceTo(run[i]) >= 1.8) {
-          simplified.push(run[i]);
+function planarizeCandidates(
+  candidates: CandidatePolyline[],
+  boundary: THREE.Vector2[],
+  metrics: DistrictMetrics,
+  edgeHasAvenue: boolean[],
+  roadGraph: RoadGraph,
+  ownRoundabouts: PlannedRoundabout[],
+): { nodes: Map<string, PlanarNode>; edges: Map<string, PlanarEdge> } {
+  const atomics: AtomicSegment[] = [];
+  for (const cand of candidates) {
+    const pts = cand.points;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const pA = pts[i];
+      const pB = pts[i + 1];
+      if (pA.distanceTo(pB) < 0.25) continue;
+      const protA = Boolean(cand.protectStart && i === 0);
+      const protB = Boolean(cand.protectEnd && i === pts.length - 2);
+      const rbA = i === 0 ? cand.startRoundaboutIdx : undefined;
+      const clipped = clipAtomicSegmentToBuildable(
+        pA,
+        pB,
+        cand.tier,
+        protA,
+        protB,
+        rbA,
+        undefined,
+        boundary,
+        metrics,
+        edgeHasAvenue,
+        roadGraph,
+        ownRoundabouts,
+      );
+      atomics.push(...clipped);
+    }
+  }
+
+  // Snap near-miss open endpoints onto existing segment interiors (prevents tiny T-gaps)
+  const T_SNAP_DIST = 0.85;
+  for (let i = 0; i < atomics.length; i++) {
+    const seg = atomics[i];
+    for (const endKey of ['a', 'b'] as const) {
+      if ((endKey === 'a' && seg.protectA) || (endKey === 'b' && seg.protectB)) continue;
+      const pt = seg[endKey];
+      let bestDist = T_SNAP_DIST;
+      let bestProj: THREE.Vector2 | null = null;
+      for (let j = 0; j < atomics.length; j++) {
+        if (i === j) continue;
+        const other = atomics[j];
+        const proj = projectPointToSegment2D(pt, other.a, other.b);
+        if (proj.t > 0.04 && proj.t < 0.96 && proj.dist < bestDist) {
+          bestDist = proj.dist;
+          bestProj = proj.point;
         }
       }
-      const last = run[run.length - 1];
-      if (simplified[simplified.length - 1].distanceTo(last) < 0.6 && simplified.length > 1) {
-        simplified[simplified.length - 1] = last;
-      } else {
-        simplified.push(last);
+      if (bestProj) {
+        seg[endKey] = bestProj.clone();
       }
-      result.push(simplified);
     }
   }
 
-  return result;
-}
-
-/**
- * If an internal street endpoint sits close to an outer avenue, cleanly connects it
- * into the outer avenue centerline with an intersection patch.
- */
-function snapEndpointToOuterAvenue(
-  endpoint: THREE.Vector2,
-  dirOut: THREE.Vector2,
-  outerAvenues: THREE.Vector2[][],
-  plan: DistrictRoadPlan,
-): THREE.Vector2 | null {
-  if (outerAvenues.length === 0) return null;
-  const hit = closestPointOnPolylines(endpoint, outerAvenues);
-  if (!hit || hit.dist > AVENUE_TOTAL_HALF + 2.4) return null;
-
-  const toHit = hit.point.clone().sub(endpoint);
-  if (toHit.length() > 0.2 && toHit.normalize().dot(dirOut) < 0.25) return null;
-
-  const yaw = -Math.atan2(hit.tangent.y, hit.tangent.x);
-  // Keep patch width slightly smaller than AVENUE_WIDTH so it stays flush inside the avenue curb
-  plan.intersections.push({ point: hit.point.clone(), width: AVENUE_WIDTH - 0.55, yaw });
-  return hit.point;
-}
-
-/**
- * Option A Step 2 & 3:
- * Attempts to extend an internal road endpoint outward along `dirOut` to a parent road
- * in `sharedRoadEdges`, creating a T-junction + access connector when spacing & roundabout rules allow.
- */
-function tryExtendEndpointToParentRoad(
-  endpoint: THREE.Vector2,
-  dirOut: THREE.Vector2,
-  sharedRoadEdges: SharedRoadEdge[],
-  boundary: THREE.Vector2[],
-  roadGraph: RoadGraph,
-  plan: DistrictRoadPlan,
-  maxReach = BOUNDARY_MARGIN + 4.2,
-): boolean {
-  if (sharedRoadEdges.length === 0) return false;
-
-  // Probe slightly forward along dirOut to find the nearest point on a shared road edge
-  const probe = endpoint.clone().addScaledVector(dirOut, Math.min(2.6, maxReach * 0.55));
-  const slot = snapToSharedRoadEdge(probe, sharedRoadEdges, boundary, roadGraph, maxReach);
-  if (!slot) return false;
-
-  // Ensure the endpoint is actually facing toward this parent road (not parallel or pointing away)
-  const towardRoad = slot.roadEdgePt.clone().sub(endpoint);
-  const distToRoadEdge = towardRoad.length();
-  if (distToRoadEdge > maxReach || distToRoadEdge < 0.2) return false;
-  if (towardRoad.clone().normalize().dot(dirOut) < 0.45) return false;
-
-  // Reject grazing angles nearly parallel to the parent road
-  if (Math.abs(dirOut.dot(slot.inwardNormal)) < 0.45) return false;
-
-  // Respect minimum T-junction spacing and roundabout clearance
-  if (!canPlaceTJunction(slot.roadCenterPt, slot.roadEdgePt, plan.tJunctions, roadGraph)) {
-    return false;
+  // Pairwise intersection split parameters
+  const splitTs: number[][] = atomics.map(() => [0, 1]);
+  for (let i = 0; i < atomics.length; i++) {
+    for (let j = i + 1; j < atomics.length; j++) {
+      const hit = segmentIntersection2D(atomics[i].a, atomics[i].b, atomics[j].a, atomics[j].b, 1e-4);
+      if (hit) {
+        splitTs[i].push(hit.t);
+        splitTs[j].push(hit.u);
+      }
+    }
   }
 
-  const ribbonStart = getTJunctionRibbonStart(slot);
-  plan.tJunctions.push({
-    slot,
-    branchWidth: ACCESS_WIDTH,
-    branchSidewalk: ACCESS_SIDEWALK,
-  });
-  plan.roads.push({
-    points: [ribbonStart, endpoint.clone()],
-    kind: 'access',
-    capStart: false,
-    capEnd: false,
-  });
-  const yaw = -Math.atan2(slot.inwardNormal.y, slot.inwardNormal.x);
-  plan.intersections.push({ point: endpoint.clone(), width: ACCESS_WIDTH, yaw });
-  return true;
+  interface RawPiece {
+    a: THREE.Vector2;
+    b: THREE.Vector2;
+    tier: RoadTier;
+    protectA: boolean;
+    protectB: boolean;
+    roundaboutIdxA?: number;
+    roundaboutIdxB?: number;
+  }
+
+  const pieces: RawPiece[] = [];
+  for (let i = 0; i < atomics.length; i++) {
+    const seg = atomics[i];
+    const ts = splitTs[i].sort((x, y) => x - y);
+    const uniq: number[] = [];
+    for (const t of ts) {
+      if (uniq.length === 0 || t - uniq[uniq.length - 1] > 1e-3) uniq.push(t);
+    }
+    for (let k = 0; k < uniq.length - 1; k++) {
+      const t0 = uniq[k];
+      const t1 = uniq[k + 1];
+      const p0 = new THREE.Vector2().lerpVectors(seg.a, seg.b, t0);
+      const p1 = new THREE.Vector2().lerpVectors(seg.a, seg.b, t1);
+      if (p0.distanceTo(p1) < 0.25) continue;
+      pieces.push({
+        a: p0,
+        b: p1,
+        tier: seg.tier,
+        protectA: seg.protectA && t0 < 0.01,
+        protectB: seg.protectB && t1 > 0.99,
+        roundaboutIdxA: seg.protectA && t0 < 0.01 ? seg.roundaboutIdxA : undefined,
+        roundaboutIdxB: seg.protectB && t1 > 0.99 ? seg.roundaboutIdxB : undefined,
+      });
+    }
+  }
+
+  // Vertex welding
+  const WELD_TOL = 0.95;
+  const nodes = new Map<string, PlanarNode>();
+  const nodeList: PlanarNode[] = [];
+  let nextNodeId = 1;
+
+  const findOrCreateNode = (
+    pt: THREE.Vector2,
+    protectedPt: boolean,
+    rbIdx?: number,
+  ): PlanarNode => {
+    if (rbIdx !== undefined) {
+      for (const n of nodeList) {
+        if (n.kind === 'roundabout_port' && n.pos.distanceTo(pt) < 0.5) return n;
+      }
+      const n: PlanarNode = {
+        id: `n-${nextNodeId++}`,
+        pos: pt.clone(),
+        kind: 'roundabout_port',
+        protectedEndpoint: true,
+        roundaboutIndex: rbIdx,
+      };
+      nodeList.push(n);
+      nodes.set(n.id, n);
+      return n;
+    }
+
+    let best: PlanarNode | null = null;
+    let bestD = WELD_TOL;
+    for (const n of nodeList) {
+      if (n.kind === 'roundabout_port') continue;
+      const d = n.pos.distanceTo(pt);
+      if (d < bestD) {
+        bestD = d;
+        best = n;
+      }
+    }
+    if (best) {
+      if (protectedPt) best.protectedEndpoint = true;
+      return best;
+    }
+
+    const n: PlanarNode = {
+      id: `n-${nextNodeId++}`,
+      pos: pt.clone(),
+      kind: 'internal',
+      protectedEndpoint: protectedPt || undefined,
+    };
+    nodeList.push(n);
+    nodes.set(n.id, n);
+    return n;
+  };
+
+  const edges = new Map<string, PlanarEdge>();
+  const pairToEdgeId = new Map<string, string>();
+  let nextEdgeId = 1;
+
+  for (const pc of pieces) {
+    const nA = findOrCreateNode(pc.a, pc.protectA, pc.roundaboutIdxA);
+    const nB = findOrCreateNode(pc.b, pc.protectB, pc.roundaboutIdxB);
+    if (nA.id === nB.id) continue;
+    if (nA.pos.distanceTo(nB.pos) < 0.35) continue;
+
+    const pairKey = nA.id < nB.id ? `${nA.id}|${nB.id}` : `${nB.id}|${nA.id}`;
+    const existingId = pairToEdgeId.get(pairKey);
+    if (existingId) {
+      const ex = edges.get(existingId)!;
+      if (pc.tier === 'avenue' && ex.tier !== 'avenue') {
+        ex.tier = 'avenue';
+        ex.width = AVENUE_WIDTH;
+        ex.sidewalk = AVENUE_SIDEWALK;
+        ex.hasDash = true;
+      }
+      continue;
+    }
+
+    const isAv = pc.tier === 'avenue';
+    const edge: PlanarEdge = {
+      id: `e-${nextEdgeId++}`,
+      fromId: nA.id,
+      toId: nB.id,
+      points: [nA.pos.clone(), nB.pos.clone()],
+      tier: pc.tier,
+      width: isAv ? AVENUE_WIDTH : LOCAL_WIDTH,
+      sidewalk: isAv ? AVENUE_SIDEWALK : LOCAL_SIDEWALK,
+      hasDash: isAv,
+    };
+    edges.set(edge.id, edge);
+    pairToEdgeId.set(pairKey, edge.id);
+  }
+
+  return { nodes, edges };
 }
 
-/**
- * Guarantees at least 1 entrance T-junction if the district has a valid road frontage
- * and no internal line happened to land on it.
- */
+// ---------------------------------------------------------------------------
+// Stage 5: External Attach Selection, Dangling-Stub Prune & Chain Merge
+// ---------------------------------------------------------------------------
+function getIncidentEdgeIds(
+  nodes: Map<string, PlanarNode>,
+  edges: Map<string, PlanarEdge>,
+): Map<string, string[]> {
+  const inc = new Map<string, string[]>();
+  for (const id of nodes.keys()) inc.set(id, []);
+  for (const e of edges.values()) {
+    inc.get(e.fromId)?.push(e.id);
+    inc.get(e.toId)?.push(e.id);
+  }
+  return inc;
+}
+
+interface AttachCandidate {
+  nodeId: string;
+  edgeId: string;
+  isFromEnd: boolean;
+  attach: ExternalRoadAttach;
+  score: number;
+}
+
+function findExternalRoadRayHit(
+  tipPos: THREE.Vector2,
+  dirOut: THREE.Vector2,
+  roadGraph: RoadGraph,
+): { attach: ExternalRoadAttach; reachDist: number; perpScore: number } | null {
+  const rayStart = tipPos.clone().addScaledVector(dirOut, -0.8);
+  const rayEnd = tipPos.clone().addScaledVector(dirOut, 4.6);
+
+  let bestSeg: RoadSegment | null = null;
+  let bestT = 0;
+  let bestDist = Infinity;
+
+  for (const seg of roadGraph.segments) {
+    for (let i = 0; i < seg.samples.length - 1; i++) {
+      const sA = seg.samples[i];
+      const sB = seg.samples[i + 1];
+      const hit = segmentIntersection2D(rayStart, rayEnd, sA.point, sB.point, 1e-4);
+      if (!hit) continue;
+      const dFromTip = hit.point.clone().sub(tipPos).dot(dirOut);
+      if (dFromTip < -0.8 || dFromTip > 4.5) continue;
+      if (Math.abs(dFromTip) < bestDist) {
+        bestDist = Math.abs(dFromTip);
+        bestSeg = seg;
+        bestT = THREE.MathUtils.lerp(sA.t, sB.t, hit.u);
+      }
+    }
+  }
+
+  if (!bestSeg) return null;
+
+  // Evaluate parent road at bestT and orient outwardNormal toward the district (opposite dirOut)
+  const evalPlus = roadGraph.evaluateRoadEdgePoint(bestSeg, bestT, 1);
+  const side: 1 | -1 = evalPlus.outwardNormal.dot(dirOut) <= 0 ? 1 : -1;
+  const evalPt = roadGraph.evaluateRoadEdgePoint(bestSeg, bestT, side);
+
+  if (isNearExistingRoundabout(evalPt.centerPoint, roadGraph, 2.2)) return null;
+
+  const perpScore = -dirOut.dot(evalPt.outwardNormal);
+  if (perpScore < 0.42) return null;
+
+  return {
+    attach: {
+      segmentId: bestSeg.id,
+      t: bestT,
+      side,
+      centerPoint: evalPt.centerPoint.clone(),
+      edgePoint: evalPt.edgePoint.clone(),
+      tangent: evalPt.tangent.clone(),
+      outwardNormal: evalPt.outwardNormal.clone(),
+      parentWidth: bestSeg.width,
+      parentSidewalk: bestSeg.sidewalkMargin,
+    },
+    reachDist: evalPt.centerPoint.distanceTo(tipPos),
+    perpScore,
+  };
+}
+
+function selectExternalAttachments(
+  nodes: Map<string, PlanarNode>,
+  edges: Map<string, PlanarEdge>,
+  roadGraph: RoadGraph,
+): void {
+  const inc = getIncidentEdgeIds(nodes, edges);
+  const candidates: AttachCandidate[] = [];
+
+  for (const [nodeId, edgeIds] of inc) {
+    if (edgeIds.length !== 1) continue;
+    const node = nodes.get(nodeId);
+    if (!node || node.kind !== 'internal') continue;
+
+    const edge = edges.get(edgeIds[0]);
+    if (!edge) continue;
+    const isFromEnd = edge.fromId === nodeId;
+    const otherPt = isFromEnd
+      ? edge.points[Math.min(1, edge.points.length - 1)]
+      : edge.points[Math.max(0, edge.points.length - 2)];
+    const dirOut = node.pos.clone().sub(otherPt);
+    if (dirOut.lengthSq() < 1e-6) continue;
+    dirOut.normalize();
+
+    const hit = findExternalRoadRayHit(node.pos, dirOut, roadGraph);
+    if (!hit) continue;
+
+    // Check if an existing junction sits directly across the road for 4-way alignment
+    let oppBonus = 0;
+    const opp = roadGraph.findOppositeJunction(
+      hit.attach.segmentId,
+      hit.attach.t,
+      hit.attach.side,
+      2.4,
+    );
+    if (opp && node.pos.distanceTo(otherPt) >= 1.8) {
+      const seg = roadGraph.getSegmentById(hit.attach.segmentId);
+      if (seg) {
+        const evalOpp = roadGraph.evaluateRoadEdgePoint(seg, opp.t, hit.attach.side);
+        if (-dirOut.dot(evalOpp.outwardNormal) >= 0.42) {
+          hit.attach.t = opp.t;
+          hit.attach.centerPoint.copy(evalOpp.centerPoint);
+          hit.attach.edgePoint.copy(evalOpp.edgePoint);
+          hit.attach.tangent.copy(evalOpp.tangent);
+          hit.attach.outwardNormal.copy(evalOpp.outwardNormal);
+          hit.attach.oppositeBranch = {
+            dir: opp.branchDir.clone(),
+            width: opp.branchWidth,
+            sidewalk: opp.branchSidewalk,
+          };
+          oppBonus = 40;
+        }
+      }
+    }
+
+    const tierBonus = edge.tier === 'avenue' ? 100 : 0;
+    const score = tierBonus + oppBonus + hit.perpScore * 20 - hit.reachDist;
+    candidates.push({
+      nodeId,
+      edgeId: edge.id,
+      isFromEnd,
+      attach: hit.attach,
+      score,
+    });
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  const acceptedEdgePts: THREE.Vector2[] = [];
+
+  for (const cand of candidates) {
+    const edge = edges.get(cand.edgeId);
+    const node = nodes.get(cand.nodeId);
+    if (!edge || !node) continue;
+
+    const minSpacing =
+      edge.tier === 'avenue' ? MIN_ENTRANCE_SPACING_AVENUE : MIN_ENTRANCE_SPACING_LOCAL;
+    const tooClose = acceptedEdgePts.some(
+      (pt) => pt.distanceTo(cand.attach.edgePoint) < minSpacing,
+    );
+    if (tooClose) continue;
+
+    acceptedEdgePts.push(cand.attach.edgePoint.clone());
+    node.kind = 'external_attach';
+    node.protectedEndpoint = true;
+    node.pos.copy(cand.attach.centerPoint);
+    node.externalAttach = cand.attach;
+
+    if (cand.isFromEnd) {
+      edge.points[0].copy(cand.attach.centerPoint);
+    } else {
+      edge.points[edge.points.length - 1].copy(cand.attach.centerPoint);
+    }
+  }
+}
+
+function pruneDanglingStubs(
+  nodes: Map<string, PlanarNode>,
+  edges: Map<string, PlanarEdge>,
+): void {
+  let removed = true;
+  while (removed) {
+    removed = false;
+    const inc = getIncidentEdgeIds(nodes, edges);
+    for (const [nodeId, edgeIds] of inc) {
+      if (edgeIds.length === 0) {
+        nodes.delete(nodeId);
+        removed = true;
+        continue;
+      }
+      if (edgeIds.length === 1) {
+        const node = nodes.get(nodeId);
+        if (node && node.kind === 'internal' && !node.protectedEndpoint) {
+          edges.delete(edgeIds[0]);
+          nodes.delete(nodeId);
+          removed = true;
+        }
+      }
+    }
+  }
+}
+
 function ensureAtLeastOneEntrance(
+  nodes: Map<string, PlanarNode>,
+  edges: Map<string, PlanarEdge>,
   boundary: THREE.Vector2[],
   sharedRoadEdges: SharedRoadEdge[],
   roadGraph: RoadGraph,
-  plan: DistrictRoadPlan,
 ): void {
-  if (plan.tJunctions.length > 0 || sharedRoadEdges.length === 0) return;
+  const hasAttach = Array.from(nodes.values()).some((n) => n.kind === 'external_attach');
+  if (hasAttach || sharedRoadEdges.length === 0) return;
 
-  // Find the deepest clear point along any sharedRoadEdge
-  let bestSlot: AccessSlot | null = null;
+  let bestAttach: ExternalRoadAttach | null = null;
+  let bestMaxDepth = 0;
   let bestScore = -Infinity;
 
   for (const shared of sharedRoadEdges) {
@@ -882,79 +1126,320 @@ function ensureAtLeastOneEntrance(
     for (let i = 1; i < steps; i++) {
       const t = THREE.MathUtils.lerp(tMin, tMax, i / steps);
       const evalPt = roadGraph.evaluateRoadEdgePoint(parentSeg, t, shared.side);
-      if (isNearRoundabout(evalPt.centerPoint, roadGraph, 2.3)) continue;
+      if (isNearExistingRoundabout(evalPt.centerPoint, roadGraph, 2.2)) continue;
 
       const probeIn = evalPt.edgePoint.clone().addScaledVector(evalPt.outwardNormal, 0.55);
       if (!pointInPolygon(probeIn, boundary)) continue;
       const hitDist = rayPolygonFirstHit(evalPt.edgePoint, evalPt.outwardNormal, boundary, 0.45);
       if (hitDist === null || hitDist < 4.5) continue;
 
-      // Prefer central & deep frontage spots
       const centerBias = 1 - Math.abs(i / steps - 0.5) * 1.4;
       const score = hitDist + centerBias * 3.0;
       if (score > bestScore) {
         bestScore = score;
-        bestSlot = {
-          parentSegment: parentSeg,
-          parentT: t,
+        bestMaxDepth = hitDist;
+        bestAttach = {
+          segmentId: parentSeg.id,
+          t,
           side: shared.side,
-          roadCenterPt: evalPt.centerPoint,
-          roadEdgePt: evalPt.edgePoint,
-          tangent: evalPt.tangent,
-          inwardNormal: evalPt.outwardNormal,
-          maxDepth: hitDist,
+          centerPoint: evalPt.centerPoint.clone(),
+          edgePoint: evalPt.edgePoint.clone(),
+          tangent: evalPt.tangent.clone(),
+          outwardNormal: evalPt.outwardNormal.clone(),
+          parentWidth: parentSeg.width,
+          parentSidewalk: parentSeg.sidewalkMargin,
         };
       }
     }
   }
 
-  if (!bestSlot) return;
+  if (!bestAttach) return;
 
-  const ribbonStart = getTJunctionRibbonStart(bestSlot);
-  const internalPolys = plan.roads.map((r) => r.points);
-  const nearest = closestPointOnPolylines(bestSlot.roadEdgePt, internalPolys);
+  const oppFallback = roadGraph.findOppositeJunction(
+    bestAttach.segmentId,
+    bestAttach.t,
+    bestAttach.side,
+    2.4,
+  );
+  if (oppFallback) {
+    const seg = roadGraph.getSegmentById(bestAttach.segmentId);
+    if (seg) {
+      const evalOpp = roadGraph.evaluateRoadEdgePoint(seg, oppFallback.t, bestAttach.side);
+      bestAttach.t = oppFallback.t;
+      bestAttach.centerPoint.copy(evalOpp.centerPoint);
+      bestAttach.edgePoint.copy(evalOpp.edgePoint);
+      bestAttach.tangent.copy(evalOpp.tangent);
+      bestAttach.outwardNormal.copy(evalOpp.outwardNormal);
+      bestAttach.oppositeBranch = {
+        dir: oppFallback.branchDir.clone(),
+        width: oppFallback.branchWidth,
+        sidewalk: oppFallback.branchSidewalk,
+      };
+    }
+  }
 
-  if (nearest && nearest.dist <= bestSlot.maxDepth - 0.8) {
-    plan.tJunctions.push({
-      slot: bestSlot,
-      branchWidth: ACCESS_WIDTH,
-      branchSidewalk: ACCESS_SIDEWALK,
+  // Find closest point on any existing edge in the planar graph
+  let targetEdge: PlanarEdge | null = null;
+  let targetPt: THREE.Vector2 | null = null;
+  let targetSegIdx = 0;
+  let bestEdgeDist = bestMaxDepth - 0.5;
+
+  for (const edge of edges.values()) {
+    for (let i = 0; i < edge.points.length - 1; i++) {
+      const proj = projectPointToSegment2D(
+        bestAttach.edgePoint,
+        edge.points[i],
+        edge.points[i + 1],
+      );
+      if (proj.dist < bestEdgeDist) {
+        bestEdgeDist = proj.dist;
+        targetEdge = edge;
+        targetPt = proj.point;
+        targetSegIdx = i;
+      }
+    }
+  }
+
+  const makeId = (prefix: string, map: Map<string, unknown>): string => {
+    let idx = map.size + 1;
+    while (map.has(`${prefix}-${idx}`)) idx++;
+    return `${prefix}-${idx}`;
+  };
+
+  const attachNode: PlanarNode = {
+    id: makeId('n-att', nodes),
+    pos: bestAttach.centerPoint.clone(),
+    kind: 'external_attach',
+    protectedEndpoint: true,
+    externalAttach: bestAttach,
+  };
+  nodes.set(attachNode.id, attachNode);
+
+  if (targetEdge && targetPt) {
+    // Split targetEdge cleanly at targetPt (or reuse endpoint if very close)
+    const fromNode = nodes.get(targetEdge.fromId)!;
+    const toNode = nodes.get(targetEdge.toId)!;
+    let joinNode: PlanarNode;
+
+    if (targetPt.distanceTo(fromNode.pos) < 0.7) {
+      joinNode = fromNode;
+    } else if (targetPt.distanceTo(toNode.pos) < 0.7) {
+      joinNode = toNode;
+    } else {
+      joinNode = {
+        id: makeId('n-split', nodes),
+        pos: targetPt.clone(),
+        kind: 'internal',
+      };
+      nodes.set(joinNode.id, joinNode);
+
+      const ptsA = [...targetEdge.points.slice(0, targetSegIdx + 1), targetPt.clone()];
+      const ptsB = [targetPt.clone(), ...targetEdge.points.slice(targetSegIdx + 1)];
+      const origToId = targetEdge.toId;
+      targetEdge.toId = joinNode.id;
+      targetEdge.points = ptsA;
+
+      const splitEdge: PlanarEdge = {
+        id: makeId('e-split', edges),
+        fromId: joinNode.id,
+        toId: origToId,
+        points: ptsB,
+        tier: targetEdge.tier,
+        width: targetEdge.width,
+        sidewalk: targetEdge.sidewalk,
+        hasDash: targetEdge.hasDash,
+      };
+      edges.set(splitEdge.id, splitEdge);
+    }
+
+    const connId = makeId('e-conn', edges);
+    edges.set(connId, {
+      id: connId,
+      fromId: attachNode.id,
+      toId: joinNode.id,
+      points: [attachNode.pos.clone(), joinNode.pos.clone()],
+      tier: 'local',
+      width: LOCAL_WIDTH,
+      sidewalk: LOCAL_SIDEWALK,
+      hasDash: false,
     });
-    plan.roads.push({
-      points: [ribbonStart, nearest.point.clone()],
-      kind: 'access',
-      capStart: false,
-      capEnd: false,
-    });
-    const yaw = -Math.atan2(bestSlot.inwardNormal.y, bestSlot.inwardNormal.x);
-    plan.intersections.push({ point: nearest.point.clone(), width: ACCESS_WIDTH, yaw });
-  } else if (bestSlot.maxDepth >= 5.2) {
-    const endPt = bestSlot.roadEdgePt
+  } else if (bestMaxDepth >= 5.0) {
+    // Narrow strip fallback: single cul-de-sac entrance road
+    const endPos = bestAttach.edgePoint
       .clone()
-      .addScaledVector(bestSlot.inwardNormal, bestSlot.maxDepth - BOUNDARY_MARGIN);
-    plan.tJunctions.push({
-      slot: bestSlot,
-      branchWidth: ACCESS_WIDTH,
-      branchSidewalk: ACCESS_SIDEWALK,
-    });
-    plan.roads.push({
-      points: [ribbonStart, endPt],
-      kind: 'access',
-      capStart: false,
-      capEnd: true,
+      .addScaledVector(bestAttach.outwardNormal, Math.max(2.6, bestMaxDepth - 2.1));
+    const endNode: PlanarNode = {
+      id: makeId('n-cds', nodes),
+      pos: endPos.clone(),
+      kind: 'culdesac',
+      protectedEndpoint: true,
+    };
+    nodes.set(endNode.id, endNode);
+    const connId = makeId('e-cds', edges);
+    edges.set(connId, {
+      id: connId,
+      fromId: attachNode.id,
+      toId: endNode.id,
+      points: [attachNode.pos.clone(), endPos],
+      tier: 'local',
+      width: LOCAL_WIDTH,
+      sidewalk: LOCAL_SIDEWALK,
+      hasDash: false,
     });
   }
+}
+
+function cleanupDisconnectedIslands(
+  nodes: Map<string, PlanarNode>,
+  edges: Map<string, PlanarEdge>,
+): void {
+  const attachIds = Array.from(nodes.values())
+    .filter((n) => n.kind === 'external_attach')
+    .map((n) => n.id);
+  if (attachIds.length === 0) return;
+
+  const adj = new Map<string, string[]>();
+  for (const id of nodes.keys()) adj.set(id, []);
+  for (const e of edges.values()) {
+    adj.get(e.fromId)?.push(e.toId);
+    adj.get(e.toId)?.push(e.fromId);
+  }
+
+  const visited = new Set<string>();
+  const queue = [...attachIds];
+  for (const id of queue) visited.add(id);
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    for (const nxt of adj.get(cur) ?? []) {
+      if (!visited.has(nxt)) {
+        visited.add(nxt);
+        queue.push(nxt);
+      }
+    }
+  }
+
+  for (const [edgeId, edge] of Array.from(edges.entries())) {
+    if (!visited.has(edge.fromId) || !visited.has(edge.toId)) {
+      edges.delete(edgeId);
+    }
+  }
+  for (const nodeId of Array.from(nodes.keys())) {
+    if (!visited.has(nodeId)) {
+      nodes.delete(nodeId);
+    }
+  }
+}
+
+function mergeCollinearChains(
+  nodes: Map<string, PlanarNode>,
+  edges: Map<string, PlanarEdge>,
+): void {
+  let merged = true;
+  while (merged) {
+    merged = false;
+    const inc = getIncidentEdgeIds(nodes, edges);
+
+    for (const [nodeId, edgeIds] of inc) {
+      if (edgeIds.length !== 2) continue;
+      const node = nodes.get(nodeId);
+      if (!node || node.kind !== 'internal') continue;
+
+      const e1 = edges.get(edgeIds[0]);
+      const e2 = edges.get(edgeIds[1]);
+      if (!e1 || !e2 || e1.id === e2.id) continue;
+      if (e1.tier !== e2.tier) continue;
+
+      // Prevent merging a loop into itself
+      const other1 = e1.fromId === nodeId ? e1.toId : e1.fromId;
+      const other2 = e2.fromId === nodeId ? e2.toId : e2.fromId;
+      if (other1 === other2) continue;
+
+      const pts1 = e1.fromId === nodeId ? [...e1.points].reverse() : [...e1.points];
+      const pts2 = e2.fromId === nodeId ? [...e2.points] : [...e2.points].reverse();
+
+      const d1 = pts1[pts1.length - 1].clone().sub(pts1[pts1.length - 2]).normalize();
+      const d2 = pts2[1].clone().sub(pts2[0]).normalize();
+      // Merge only when gentle continuation (< ~35 deg bend)
+      if (d1.dot(d2) < 0.82) continue;
+
+      const combinedPts = [...pts1, ...pts2.slice(1)];
+      e1.fromId = other1;
+      e1.toId = other2;
+      e1.points = combinedPts;
+
+      edges.delete(e2.id);
+      nodes.delete(nodeId);
+      merged = true;
+      break;
+    }
+  }
+}
+
+function computePadBoundary(
+  boundary: THREE.Vector2[],
+  metrics: DistrictMetrics,
+  edgeHasAvenue: boolean[],
+): THREE.Vector2[] {
+  const n = boundary.length;
+  if (n < 3) return boundary.map((p) => p.clone());
+
+  const rawInsets = new Array<number>(n).fill(0);
+  for (let i = 0; i < n; i++) {
+    if (metrics.roadFacingEdges[i]) {
+      rawInsets[i] = metrics.roadFacingHalfWidths[i] || 1.75;
+    } else if (edgeHasAvenue[i]) {
+      rawInsets[i] = AVENUE_TOTAL_HALF;
+    }
+  }
+
+  // Collapse tiny road-curve chords (< 3.0m) along gentle bends so inward corner offsets never overshoot
+  const simpPts: THREE.Vector2[] = [];
+  const simpInsets: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const prevIdx = (i - 1 + n) % n;
+    const nextIdx = (i + 1) % n;
+    const isGentleRoadCurvePt =
+      metrics.roadFacingEdges[prevIdx] &&
+      metrics.roadFacingEdges[i] &&
+      Math.abs(rawInsets[prevIdx] - rawInsets[i]) < 0.2 &&
+      simpPts.length > 0 &&
+      simpPts[simpPts.length - 1].distanceTo(boundary[i]) < 3.2 &&
+      boundary[i].distanceTo(boundary[nextIdx]) < 3.2;
+
+    if (isGentleRoadCurvePt) {
+      const d1 = boundary[i].clone().sub(simpPts[simpPts.length - 1]).normalize();
+      const d2 = boundary[nextIdx].clone().sub(boundary[i]).normalize();
+      if (d1.dot(d2) > 0.92) continue;
+    }
+    simpPts.push(boundary[i]);
+    simpInsets.push(rawInsets[i]);
+  }
+
+  const inset = insetPolygonPerEdge(simpPts, simpInsets);
+  if (inset.length < 3) return boundary.map((p) => p.clone());
+  if (polylineSelfIntersects(inset, true)) return boundary.map((p) => p.clone());
+
+  const area = polygonSignedArea(inset);
+  if (Math.abs(area) < 4 || Math.sign(area) !== Math.sign(metrics.signedArea)) {
+    return boundary.map((p) => p.clone());
+  }
+  return inset;
 }
 
 function sampleMarginTrees(
   boundary: THREE.Vector2[],
   roadGraph: RoadGraph,
-  plannedRoads: PlannedRoadSpec[],
+  edges: PlanarEdge[],
+  roundabouts: PlannedRoundabout[],
   spacing = 4.6,
 ): THREE.Vector2[] {
   const spots: THREE.Vector2[] = [];
-  const center = computePolygonCentroid(boundary);
+  for (const rb of roundabouts) {
+    spots.push(rb.center.clone());
+  }
 
+  const center = computePolygonCentroid(boundary);
   for (let i = 0; i < boundary.length; i++) {
     const a = boundary[i];
     const b = boundary[(i + 1) % boundary.length];
@@ -968,12 +1453,13 @@ function sampleMarginTrees(
         p.addScaledVector(toCenter.normalize(), 0.95);
       }
       if (!pointInPolygon(p, boundary)) continue;
+      if (roadGraph.isPointInsideRoadCorridor(p, 0.35)) continue;
       if (roadGraph.getMinDistanceToAnyRoad(p) < 1.35) continue;
 
       let nearPlanned = false;
-      for (const r of plannedRoads) {
-        const clearance = r.kind === 'avenue' ? AVENUE_TOTAL_HALF + 0.7 : 1.6;
-        if (distToPolyline(p, r.points) < clearance) {
+      for (const e of edges) {
+        const clearance = e.width * 0.5 + e.sidewalk + 0.65;
+        if (distToPolyline(p, e.points) < clearance) {
           nearPlanned = true;
           break;
         }
@@ -987,13 +1473,6 @@ function sampleMarginTrees(
 // ---------------------------------------------------------------------------
 // Public Planner, Previewer, and Committer
 // ---------------------------------------------------------------------------
-
-/**
- * Option A Pure Planner:
- * 1. (Optional) Plans outer perimeter avenue for large blocks.
- * 2. Fills the entire district interior with the chosen thin street network first.
- * 3. Automatically extends frontage-facing internal lines to parent roads as T-junctions.
- */
 export function planDistrictRoads(
   boundary: THREE.Vector2[],
   sharedRoadEdges: SharedRoadEdge[],
@@ -1003,77 +1482,112 @@ export function planDistrictRoads(
   const cfg = DENSITY_CONFIG[options.density];
   const metrics = analyzeDistrict(boundary, sharedRoadEdges, roadGraph);
 
-  const plan: DistrictRoadPlan = {
-    options: { ...options },
-    tJunctions: [],
-    roads: [],
-    roundabouts: [],
-    intersections: [],
-    culDeSacs: [],
-    treeSpots: [],
-    outerAvenueCount: 0,
-  };
-
-  // Step 0: Outer perimeter avenue (large blocks or manual override)
-  const outerAvenues = planOuterAvenue(
+  const avenueResult = buildOuterAvenuePolylines(
     boundary,
-    sharedRoadEdges,
     metrics,
     options.outerAvenue,
     roadGraph,
-    plan,
   );
-  plan.outerAvenueCount = outerAvenues.length;
+  const patternResult = generatePatternCandidates(
+    options.pattern,
+    boundary,
+    metrics,
+    cfg,
+    roadGraph,
+    avenueResult.polylines,
+  );
 
-  // Step 1 & 2: Generate internal network first -> extend to parent roads / outer avenue
-  if (options.pattern === 'grid') {
-    planGridPatternA(boundary, sharedRoadEdges, metrics, cfg, roadGraph, outerAvenues, plan);
-  } else if (options.pattern === 'organic') {
-    planOrganicPatternA(boundary, sharedRoadEdges, metrics, cfg, roadGraph, outerAvenues, plan);
-  } else if (options.pattern === 'culdesac') {
-    planCulDeSacPatternA(boundary, sharedRoadEdges, metrics, cfg, roadGraph, outerAvenues, plan);
-  } else if (options.pattern === 'radial') {
-    const ok = planRadialPatternA(boundary, sharedRoadEdges, metrics, roadGraph, outerAvenues, plan);
-    if (!ok) {
-      // Keep any outer avenue, reset internal features, fall back to cul-de-sac
-      plan.roads = plan.roads.filter((r) => r.kind === 'avenue');
-      plan.roundabouts = [];
-      plan.intersections = [];
-      plan.culDeSacs = [];
-      plan.treeSpots = [];
-      planCulDeSacPatternA(boundary, sharedRoadEdges, metrics, cfg, roadGraph, outerAvenues, plan);
-      plan.fallbackNote = '구역 폭이 로터리에 비해 좁아 골목(Cul-de-sac)형으로 자동 전환되었습니다';
+  const fallbackNote = patternResult.fallbackNote ?? avenueResult.fallbackNote;
+
+  const { nodes, edges } = planarizeCandidates(
+    patternResult.candidates,
+    boundary,
+    metrics,
+    avenueResult.edgeHasAvenue,
+    roadGraph,
+    patternResult.roundabouts,
+  );
+
+  // If radial pattern couldn't keep its roundabout ports intact, drop unlinked roundabout
+  if (patternResult.roundabouts.length > 0) {
+    const portCount = Array.from(nodes.values()).filter((n) => n.kind === 'roundabout_port').length;
+    if (portCount < 2) {
+      patternResult.roundabouts.length = 0;
+    } else {
+      // Allow radial spokes to remain as clean cul-de-sacs if they didn't connect to ring/parent
+      const inc = getIncidentEdgeIds(nodes, edges);
+      for (const [nodeId, edgeIds] of inc) {
+        if (edgeIds.length === 1) {
+          const n = nodes.get(nodeId);
+          if (n && n.kind === 'internal' && distToPolygonBoundary(n.pos, boundary) >= 1.55) {
+            const edge = edges.get(edgeIds[0]);
+            if (edge && edge.points[0].distanceTo(edge.points[edge.points.length - 1]) >= 2.6) {
+              n.kind = 'culdesac';
+              n.protectedEndpoint = true;
+            }
+          }
+        }
+      }
     }
   }
 
-  // Step 3: Guarantee at least 1 entrance if district touches a parent road
-  ensureAtLeastOneEntrance(boundary, sharedRoadEdges, roadGraph, plan);
+  selectExternalAttachments(nodes, edges, roadGraph);
+  pruneDanglingStubs(nodes, edges);
+  ensureAtLeastOneEntrance(nodes, edges, boundary, sharedRoadEdges, roadGraph);
+  cleanupDisconnectedIslands(nodes, edges);
+  mergeCollinearChains(nodes, edges);
 
-  if (plan.roads.length === 0 && !plan.fallbackNote) {
-    plan.fallbackNote = '구역이 좁아 내부 도로가 생략되었습니다 (간격을 촘촘하게 바꿔보세요)';
+  const finalNodes = Array.from(nodes.values());
+  const finalEdges = Array.from(edges.values());
+
+  const entranceCount = finalNodes.filter((n) => n.kind === 'external_attach').length;
+  const localRoadCount = finalEdges.filter((e) => e.tier === 'local').length;
+  const outerAvenueCount = avenueResult.polylines.length;
+
+  const network: PlanarRoadNetwork = {
+    nodes: finalNodes,
+    edges: finalEdges,
+    roundabouts: patternResult.roundabouts,
+  };
+
+  let finalNote = fallbackNote;
+  if (finalEdges.length === 0 && !finalNote) {
+    finalNote = '구역이 좁아 내부 도로가 생략되었습니다 (간격을 촘촘하게 바꿔보세요)';
   }
 
-  plan.treeSpots.push(...sampleMarginTrees(boundary, roadGraph, plan.roads));
-  return plan;
+  const padBoundary = computePadBoundary(boundary, metrics, avenueResult.edgeHasAvenue);
+
+  const treeSpots = sampleMarginTrees(
+    padBoundary,
+    roadGraph,
+    finalEdges,
+    patternResult.roundabouts,
+  );
+
+  return {
+    options: { ...options },
+    network,
+    padBoundary,
+    treeSpots,
+    entranceCount,
+    localRoadCount,
+    outerAvenueCount,
+    fallbackNote: finalNote,
+  };
 }
 
-/**
- * Renders a lightweight live 3D preview:
- * - Amber: Outer perimeter avenue (2.20m)
- * - Blue: T-junction access connectors (1.85m)
- * - Teal-Green: Thin internal streets (1.15m)
- */
 export function buildDistrictPlanPreview(
   boundary: THREE.Vector2[],
   plan: DistrictRoadPlan,
-  roadGraph: RoadGraph,
+  _roadGraph: RoadGraph,
 ): THREE.Group {
   const group = new THREE.Group();
 
+  const padPoly = plan.padBoundary.length >= 3 ? plan.padBoundary : boundary;
   const shape = new THREE.Shape();
-  shape.moveTo(boundary[0].x, -boundary[0].y);
-  for (let i = 1; i < boundary.length; i++) {
-    shape.lineTo(boundary[i].x, -boundary[i].y);
+  shape.moveTo(padPoly[0].x, -padPoly[0].y);
+  for (let i = 1; i < padPoly.length; i++) {
+    shape.lineTo(padPoly[i].x, -padPoly[i].y);
   }
   shape.closePath();
   const padGeo = new THREE.ShapeGeometry(shape);
@@ -1100,605 +1614,46 @@ export function buildDistrictPlanPreview(
     ),
   );
 
-  const avenuePreviewMat = new THREE.MeshBasicMaterial({
-    color: 0xe08a1e,
-    transparent: true,
-    opacity: 0.75,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  });
-  const accessPreviewMat = new THREE.MeshBasicMaterial({
-    color: 0x2574d9,
-    transparent: true,
-    opacity: 0.68,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  });
-  const thinPreviewMat = new THREE.MeshBasicMaterial({
-    color: 0x24a168,
-    transparent: true,
-    opacity: 0.74,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  });
+  const previewMats = {
+    avenueMat: new THREE.MeshBasicMaterial({
+      color: 0xe08a1e,
+      transparent: true,
+      opacity: 0.75,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    }),
+    localMat: new THREE.MeshBasicMaterial({
+      color: 0x24a168,
+      transparent: true,
+      opacity: 0.74,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    }),
+    junctionMat: new THREE.MeshBasicMaterial({
+      color: 0x2574d9,
+      transparent: true,
+      opacity: 0.7,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    }),
+  };
 
-  // Preview T-junction stubs
-  for (const tj of plan.tJunctions) {
-    const start3 = new THREE.Vector3(tj.slot.roadCenterPt.x, 0, tj.slot.roadCenterPt.y);
-    const ribbonStart = getTJunctionRibbonStart(tj.slot);
-    const end3 = new THREE.Vector3(ribbonStart.x, 0, ribbonStart.y);
-    const isAvenue = tj.branchWidth >= AVENUE_WIDTH - 0.05;
-    const stub = roadGraph.createPreviewRibbon(
-      [start3, end3],
-      tj.branchWidth,
-      0.17,
-      isAvenue ? avenuePreviewMat : accessPreviewMat,
-    );
-    if (stub) group.add(stub);
-  }
-
-  // Preview roads
-  for (const r of plan.roads) {
-    const pts3 = r.points.map((p) => new THREE.Vector3(p.x, 0, p.y));
-    const w = r.kind === 'avenue' ? AVENUE_WIDTH : r.kind === 'access' ? ACCESS_WIDTH : THIN_WIDTH;
-    const mat =
-      r.kind === 'avenue'
-        ? avenuePreviewMat
-        : r.kind === 'access'
-          ? accessPreviewMat
-          : thinPreviewMat;
-    const y = r.kind === 'avenue' ? 0.178 : r.kind === 'access' ? 0.172 : 0.175;
-    const mesh = roadGraph.createPreviewRibbon(pts3, w, y, mat);
-    if (mesh) group.add(mesh);
-  }
-
-  // Preview cul-de-sac bulbs
-  for (const c of plan.culDeSacs) {
-    const geo = new THREE.CircleGeometry(c.radius, 18);
-    geo.rotateX(-Math.PI / 2);
-    const mesh = new THREE.Mesh(geo, c.kind === 'access' ? accessPreviewMat : thinPreviewMat);
-    mesh.position.set(c.center.x, 0.172, c.center.y);
-    group.add(mesh);
-  }
-
-  // Preview roundabouts
-  for (const rb of plan.roundabouts) {
-    const ringGeo = new THREE.RingGeometry(rb.islandRadius, rb.outerRadius, 28);
-    ringGeo.rotateX(-Math.PI / 2);
-    const ring = new THREE.Mesh(ringGeo, accessPreviewMat);
-    ring.position.set(rb.center.x, 0.18, rb.center.y);
-    group.add(ring);
-  }
-
+  group.add(buildPlanarNetworkPreview(plan.network, previewMats));
   return group;
 }
 
-/**
- * Commits a finalized DistrictRoadPlan into the real 3D RoadGraph.
- */
 export function commitDistrictRoadPlan(
   districtId: string,
   plan: DistrictRoadPlan,
   roadGraph: RoadGraph,
 ): DistrictRoadBuildResult {
-  const segments: RoadSegment[] = [];
-  let thinRoadCount = 0;
-
-  for (const tj of plan.tJunctions) {
-    roadGraph.addTJunctionApron({
-      districtId,
-      roadCenterPt: tj.slot.roadCenterPt,
-      tangent: tj.slot.tangent,
-      inwardNormal: tj.slot.inwardNormal,
-      parentWidth: tj.slot.parentSegment.width,
-      parentSidewalk: tj.slot.parentSegment.sidewalkMargin,
-      branchWidth: tj.branchWidth,
-      branchSidewalk: tj.branchSidewalk,
-    });
-  }
-
-  for (const rb of plan.roundabouts) {
-    roadGraph.addRoundabout(rb.center, rb.outerRadius, rb.islandRadius, districtId);
-  }
-
-  for (const r of plan.roads) {
-    const isThin = r.kind === 'thin';
-    const isAvenue = r.kind === 'avenue';
-    const seg = roadGraph.addRoad(
-      r.points.map((p) => new THREE.Vector3(p.x, 0, p.y)),
-      {
-        districtId,
-        width: isAvenue ? AVENUE_WIDTH : isThin ? THIN_WIDTH : ACCESS_WIDTH,
-        sidewalkMargin: isAvenue ? AVENUE_SIDEWALK : isThin ? THIN_SIDEWALK : ACCESS_SIDEWALK,
-        capStart: r.capStart,
-        capEnd: r.capEnd,
-        noDash: isThin,
-      },
-    );
-    if (seg) {
-      segments.push(seg);
-      if (isThin) thinRoadCount += 1;
-    }
-  }
-
-  for (const inter of plan.intersections) {
-    roadGraph.addIntersectionPatch(inter.point, inter.width, inter.yaw, districtId);
-  }
-
-  for (const bulb of plan.culDeSacs) {
-    roadGraph.addCulDeSacBulb(
-      bulb.center,
-      bulb.radius,
-      bulb.kind === 'thin' ? THIN_SIDEWALK : ACCESS_SIDEWALK,
-      districtId,
-    );
-  }
-
+  const segments = roadGraph.commitPlanarNetwork(districtId, plan.network);
   return {
     segments,
     treeSpots: plan.treeSpots,
-    junctionCount: plan.tJunctions.length,
-    thinRoadCount,
+    junctionCount: plan.entranceCount,
+    thinRoadCount: plan.localRoadCount,
     outerAvenueCount: plan.outerAvenueCount,
     fallbackNote: plan.fallbackNote,
   };
-}
-
-// ---------------------------------------------------------------------------
-// Pattern 1 (Option A): Grid — Clipped full-interior thin grid -> Auto-extend
-// ---------------------------------------------------------------------------
-function planGridPatternA(
-  boundary: THREE.Vector2[],
-  sharedRoadEdges: SharedRoadEdge[],
-  metrics: DistrictMetrics,
-  cfg: { spacingU: number; spacingV: number },
-  roadGraph: RoadGraph,
-  outerAvenues: THREE.Vector2[][],
-  plan: DistrictRoadPlan,
-): void {
-  const { uAxis, vAxis, frameOrigin, uMin, uMax, vMin, vMax } = metrics;
-  const margin = outerAvenues.length > 0 ? 1.8 : BOUNDARY_MARGIN;
-  const gridYaw = -Math.atan2(vAxis.y, vAxis.x);
-
-  const toWorld = (u: number, v: number): THREE.Vector2 =>
-    frameOrigin.clone().addScaledVector(uAxis, u).addScaledVector(vAxis, v);
-
-  // Center grid lines nicely within the district's local span
-  const uCenter = (uMin + uMax) * 0.5;
-  const vCenter = (vMin + vMax) * 0.5;
-
-  const uCoords: number[] = [];
-  const uStepsHalf = Math.ceil((uMax - uMin) / (2 * cfg.spacingU)) + 1;
-  for (let k = -uStepsHalf; k <= uStepsHalf; k++) {
-    const u = uCenter + k * cfg.spacingU;
-    if (u > uMin + 1.5 && u < uMax - 1.5) uCoords.push(u);
-  }
-
-  const vCoords: number[] = [];
-  const vStepsHalf = Math.ceil((vMax - vMin) / (2 * cfg.spacingV)) + 1;
-  for (let m = -vStepsHalf; m <= vStepsHalf; m++) {
-    const v = vCenter + m * cfg.spacingV;
-    if (v > vMin + 1.5 && v < vMax - 1.5) vCoords.push(v);
-  }
-
-  const verticalRuns: [THREE.Vector2, THREE.Vector2][] = [];
-  const horizontalRuns: [THREE.Vector2, THREE.Vector2][] = [];
-
-  // 1. Generate & clip vertical lines (along vAxis, perpendicular to frontage)
-  for (const u of uCoords) {
-    const a = toWorld(u, vMin - 1.0);
-    const b = toWorld(u, vMax + 1.0);
-    const clipped = clipPolylineToInterior([a, b], boundary, margin, roadGraph, outerAvenues, 2.8);
-    for (const run of clipped) {
-      let start = run[0].clone();
-      let end = run[run.length - 1].clone();
-      let capStart = true;
-      let capEnd = true;
-
-      // Try extending start (toward -vAxis / frontage) to parent road or outer avenue
-      const extStartRoad = tryExtendEndpointToParentRoad(
-        start,
-        vAxis.clone().negate(),
-        sharedRoadEdges,
-        boundary,
-        roadGraph,
-        plan,
-      );
-      if (extStartRoad) {
-        capStart = false;
-      } else {
-        const avHit = snapEndpointToOuterAvenue(start, vAxis.clone().negate(), outerAvenues, plan);
-        if (avHit) {
-          start = avHit;
-          capStart = false;
-        }
-      }
-
-      // Try extending end (toward +vAxis / back) to outer avenue or opposite parent road
-      const extEndRoad = tryExtendEndpointToParentRoad(
-        end,
-        vAxis,
-        sharedRoadEdges,
-        boundary,
-        roadGraph,
-        plan,
-      );
-      if (extEndRoad) {
-        capEnd = false;
-      } else {
-        const avHit = snapEndpointToOuterAvenue(end, vAxis, outerAvenues, plan);
-        if (avHit) {
-          end = avHit;
-          capEnd = false;
-        }
-      }
-
-      verticalRuns.push([start, end]);
-      plan.roads.push({ points: [start, end], kind: 'thin', capStart, capEnd });
-    }
-  }
-
-  // 2. Generate & clip horizontal lines (along uAxis, parallel to frontage)
-  for (const v of vCoords) {
-    const a = toWorld(uMin - 1.0, v);
-    const b = toWorld(uMax + 1.0, v);
-    const clipped = clipPolylineToInterior([a, b], boundary, margin, roadGraph, outerAvenues, 2.8);
-    for (const run of clipped) {
-      let start = run[0].clone();
-      let end = run[run.length - 1].clone();
-      let capStart = true;
-      let capEnd = true;
-
-      const extStartRoad = tryExtendEndpointToParentRoad(
-        start,
-        uAxis.clone().negate(),
-        sharedRoadEdges,
-        boundary,
-        roadGraph,
-        plan,
-      );
-      if (extStartRoad) {
-        capStart = false;
-      } else {
-        const avHit = snapEndpointToOuterAvenue(start, uAxis.clone().negate(), outerAvenues, plan);
-        if (avHit) {
-          start = avHit;
-          capStart = false;
-        }
-      }
-
-      const extEndRoad = tryExtendEndpointToParentRoad(
-        end,
-        uAxis,
-        sharedRoadEdges,
-        boundary,
-        roadGraph,
-        plan,
-      );
-      if (extEndRoad) {
-        capEnd = false;
-      } else {
-        const avHit = snapEndpointToOuterAvenue(end, uAxis, outerAvenues, plan);
-        if (avHit) {
-          end = avHit;
-          capEnd = false;
-        }
-      }
-
-      horizontalRuns.push([start, end]);
-      plan.roads.push({ points: [start, end], kind: 'thin', capStart, capEnd });
-    }
-  }
-
-  // 3. Place crisp intersection patches where vertical & horizontal grid lines cross
-  for (const [vA, vB] of verticalRuns) {
-    for (const [hA, hB] of horizontalRuns) {
-      if (segmentsProperlyIntersect(vA, vB, hA, hB, 1e-3)) {
-        const abx = vB.x - vA.x;
-        const aby = vB.y - vA.y;
-        const cdx = hB.x - hA.x;
-        const cdy = hB.y - hA.y;
-        const denom = abx * cdy - aby * cdx;
-        if (Math.abs(denom) > 1e-6) {
-          const t = ((hA.x - vA.x) * cdy - (hA.y - vA.y) * cdx) / denom;
-          const pt = new THREE.Vector2(vA.x + abx * t, vA.y + aby * t);
-          plan.intersections.push({ point: pt, width: THIN_WIDTH, yaw: gridYaw });
-        }
-      }
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Pattern 2 (Option A): Organic — Flowing curved internal network -> Auto-extend
-// ---------------------------------------------------------------------------
-function planOrganicPatternA(
-  boundary: THREE.Vector2[],
-  sharedRoadEdges: SharedRoadEdge[],
-  metrics: DistrictMetrics,
-  cfg: { spacingU: number; spacingV: number },
-  roadGraph: RoadGraph,
-  outerAvenues: THREE.Vector2[][],
-  plan: DistrictRoadPlan,
-): void {
-  const { uAxis, vAxis, frameOrigin, uMin, uMax, vMin, vMax } = metrics;
-  const margin = outerAvenues.length > 0 ? 1.8 : BOUNDARY_MARGIN;
-  const waveAmp = Math.min(2.2, cfg.spacingU * 0.22);
-  const waveFreq = (Math.PI * 2) / Math.max(18, cfg.spacingV * 2.6);
-
-  const toWorld = (u: number, v: number): THREE.Vector2 =>
-    frameOrigin.clone().addScaledVector(uAxis, u).addScaledVector(vAxis, v);
-
-  const uCenter = (uMin + uMax) * 0.5;
-  const vCenter = (vMin + vMax) * 0.5;
-
-  // 1. Gently waving vertical collector curves
-  const uStepsHalf = Math.ceil((uMax - uMin) / (2 * cfg.spacingU)) + 1;
-  for (let k = -uStepsHalf; k <= uStepsHalf; k++) {
-    const baseU = uCenter + k * cfg.spacingU;
-    if (baseU <= uMin + 1.5 || baseU >= uMax - 1.5) continue;
-
-    const rawPts: THREE.Vector2[] = [];
-    const sampleN = Math.max(8, Math.ceil((vMax - vMin) / 2.2));
-    for (let s = 0; s <= sampleN; s++) {
-      const v = THREE.MathUtils.lerp(vMin - 1.0, vMax + 1.0, s / sampleN);
-      const u = baseU + Math.sin((v - vCenter) * waveFreq + k * 0.9) * waveAmp;
-      rawPts.push(toWorld(u, v));
-    }
-
-    const clipped = clipPolylineToInterior(rawPts, boundary, margin, roadGraph, outerAvenues, 3.2);
-    for (const run of clipped) {
-      const start = run[0];
-      const end = run[run.length - 1];
-      const startDir = run[0].clone().sub(run[1]).normalize();
-      const endDir = run[run.length - 1].clone().sub(run[run.length - 2]).normalize();
-
-      let capStart = true;
-      let capEnd = true;
-
-      if (tryExtendEndpointToParentRoad(start, startDir, sharedRoadEdges, boundary, roadGraph, plan)) {
-        capStart = false;
-      } else {
-        const avHit = snapEndpointToOuterAvenue(start, startDir, outerAvenues, plan);
-        if (avHit) {
-          run.unshift(avHit);
-          capStart = false;
-        }
-      }
-
-      if (tryExtendEndpointToParentRoad(end, endDir, sharedRoadEdges, boundary, roadGraph, plan)) {
-        capEnd = false;
-      } else {
-        const avHit = snapEndpointToOuterAvenue(end, endDir, outerAvenues, plan);
-        if (avHit) {
-          run.push(avHit);
-          capEnd = false;
-        } else if (distToPolygonBoundary(end, boundary) >= 1.7) {
-          plan.culDeSacs.push({ center: end.clone(), radius: 0.92, kind: 'thin' });
-        }
-      }
-
-      plan.roads.push({ points: run, kind: 'thin', capStart, capEnd });
-    }
-  }
-
-  // 2. Gently waving horizontal cross-curves
-  const vStepsHalf = Math.ceil((vMax - vMin) / (2 * cfg.spacingV)) + 1;
-  for (let m = -vStepsHalf; m <= vStepsHalf; m++) {
-    const baseV = vCenter + m * cfg.spacingV;
-    if (baseV <= vMin + 1.8 || baseV >= vMax - 1.8) continue;
-
-    const rawPts: THREE.Vector2[] = [];
-    const sampleN = Math.max(8, Math.ceil((uMax - uMin) / 2.2));
-    for (let s = 0; s <= sampleN; s++) {
-      const u = THREE.MathUtils.lerp(uMin - 1.0, uMax + 1.0, s / sampleN);
-      const v = baseV + Math.sin((u - uCenter) * waveFreq + m * 1.1) * (waveAmp * 0.8);
-      rawPts.push(toWorld(u, v));
-    }
-
-    const clipped = clipPolylineToInterior(rawPts, boundary, margin, roadGraph, outerAvenues, 3.4);
-    for (const run of clipped) {
-      const start = run[0];
-      const end = run[run.length - 1];
-      const startDir = run[0].clone().sub(run[1]).normalize();
-      const endDir = run[run.length - 1].clone().sub(run[run.length - 2]).normalize();
-
-      let capStart = true;
-      let capEnd = true;
-
-      const avStart = snapEndpointToOuterAvenue(start, startDir, outerAvenues, plan);
-      if (avStart) {
-        run.unshift(avStart);
-        capStart = false;
-      }
-      const avEnd = snapEndpointToOuterAvenue(end, endDir, outerAvenues, plan);
-      if (avEnd) {
-        run.push(avEnd);
-        capEnd = false;
-      }
-
-      plan.roads.push({ points: run, kind: 'thin', capStart, capEnd });
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Pattern 3 (Option A): Cul-de-sac — Parallel interior spines + alternating alleys
-// ---------------------------------------------------------------------------
-function planCulDeSacPatternA(
-  boundary: THREE.Vector2[],
-  sharedRoadEdges: SharedRoadEdge[],
-  metrics: DistrictMetrics,
-  cfg: { spacingU: number; spacingV: number },
-  roadGraph: RoadGraph,
-  outerAvenues: THREE.Vector2[][],
-  plan: DistrictRoadPlan,
-): void {
-  const { uAxis, vAxis, frameOrigin, uMin, uMax, vMin, vMax } = metrics;
-  const margin = outerAvenues.length > 0 ? 1.8 : BOUNDARY_MARGIN;
-  const spineYaw = -Math.atan2(vAxis.y, vAxis.x);
-
-  const toWorld = (u: number, v: number): THREE.Vector2 =>
-    frameOrigin.clone().addScaledVector(uAxis, u).addScaledVector(vAxis, v);
-
-  const uCenter = (uMin + uMax) * 0.5;
-  const uSpacing = cfg.spacingU * 1.15;
-  const uStepsHalf = Math.ceil((uMax - uMin) / (2 * uSpacing)) + 1;
-  const spines: [THREE.Vector2, THREE.Vector2][] = [];
-
-  for (let k = -uStepsHalf; k <= uStepsHalf; k++) {
-    const u = uCenter + k * uSpacing;
-    if (u <= uMin + 1.8 || u >= uMax - 1.8) continue;
-
-    const a = toWorld(u, vMin - 1.0);
-    const b = toWorld(u, vMax + 1.0);
-    const clipped = clipPolylineToInterior([a, b], boundary, margin, roadGraph, outerAvenues, 3.2);
-
-    for (const run of clipped) {
-      const start = run[0].clone();
-      const end = run[run.length - 1].clone();
-      let capStart = true;
-
-      if (
-        tryExtendEndpointToParentRoad(
-          start,
-          vAxis.clone().negate(),
-          sharedRoadEdges,
-          boundary,
-          roadGraph,
-          plan,
-        )
-      ) {
-        capStart = false;
-      } else {
-        const avHit = snapEndpointToOuterAvenue(start, vAxis.clone().negate(), outerAvenues, plan);
-        if (avHit) {
-          start.copy(avHit);
-          capStart = false;
-        }
-      }
-
-      plan.roads.push({ points: [start, end], kind: 'thin', capStart, capEnd: true });
-      spines.push([start, end]);
-
-      if (distToPolygonBoundary(end, boundary) >= 1.65) {
-        plan.culDeSacs.push({ center: end.clone(), radius: 1.05, kind: 'thin' });
-      }
-
-      // Alternating short residential cul-de-sac side alleys along the spine
-      const spineLen = start.distanceTo(end);
-      const steps = Math.floor((spineLen - 2.4) / cfg.spacingV);
-      for (let s = 1; s <= steps; s++) {
-        const origin = start.clone().lerp(end, (s * cfg.spacingV) / spineLen);
-        for (const sideSign of [1, -1] as const) {
-          const twigDir = uAxis.clone().multiplyScalar(sideSign);
-          const maxTwig = Math.min(uSpacing * 0.44, 5.4);
-          const twigEnd = origin.clone().addScaledVector(twigDir, maxTwig);
-          const clippedTwig = clipPolylineToInterior(
-            [origin, twigEnd],
-            boundary,
-            margin,
-            roadGraph,
-            outerAvenues,
-            2.6,
-          );
-          if (clippedTwig.length === 0) continue;
-
-          const segEnd = clippedTwig[0][clippedTwig[0].length - 1];
-          const tooCloseOther = spines.some(
-            ([sa, sb]) => sa !== start && distToSegment2D(segEnd, sa, sb) < 3.2,
-          );
-          if (tooCloseOther) continue;
-
-          plan.roads.push({ points: [origin, segEnd], kind: 'thin', capStart: false, capEnd: true });
-          plan.intersections.push({ point: origin.clone(), width: THIN_WIDTH, yaw: spineYaw });
-          if (distToPolygonBoundary(segEnd, boundary) >= 1.5) {
-            plan.culDeSacs.push({ center: segEnd.clone(), radius: 0.88, kind: 'thin' });
-          }
-        }
-      }
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Pattern 4 (Option A): Radial — Pole-of-inaccessibility roundabout + spokes -> Auto-extend
-// ---------------------------------------------------------------------------
-function planRadialPatternA(
-  boundary: THREE.Vector2[],
-  sharedRoadEdges: SharedRoadEdge[],
-  metrics: DistrictMetrics,
-  roadGraph: RoadGraph,
-  outerAvenues: THREE.Vector2[][],
-  plan: DistrictRoadPlan,
-): boolean {
-  const center = metrics.bestCenter;
-  const clearance = metrics.maxInscribedRadius;
-
-  if (!pointInPolygon(center, boundary) || clearance < 5.6) return false;
-  if (roadGraph.getMinDistanceToAnyRoad(center) < 4.5) return false;
-
-  const outerR = Math.min(2.5, Math.max(2.0, clearance * 0.25));
-  const islandR = outerR * 0.46;
-
-  plan.roundabouts.push({ center: center.clone(), outerRadius: outerR, islandRadius: islandR });
-  plan.treeSpots.push(center.clone());
-
-  const margin = outerAvenues.length > 0 ? 1.8 : BOUNDARY_MARGIN;
-  const spokeCount = clearance >= 9.0 ? 6 : 4;
-  const baseAngle = Math.atan2(-metrics.vAxis.y, -metrics.vAxis.x);
-
-  for (let i = 0; i < spokeCount; i++) {
-    const ang = baseAngle + (i / spokeCount) * Math.PI * 2;
-    const dir = new THREE.Vector2(Math.cos(ang), Math.sin(ang));
-    const hit = rayPolygonFirstHit(center, dir, boundary, outerR);
-    if (hit === null || hit < outerR + margin + 2.0) continue;
-
-    const spokeStart = center.clone().addScaledVector(dir, outerR - 0.12);
-    const farEnd = center.clone().addScaledVector(dir, hit - margin);
-
-    const clipped = clipPolylineToInterior(
-      [spokeStart, farEnd],
-      boundary,
-      margin * 0.75,
-      roadGraph,
-      outerAvenues,
-      2.0,
-    );
-    if (clipped.length === 0) continue;
-
-    let spokeEnd = clipped[0][clipped[0].length - 1];
-    let capEnd = true;
-
-    // Auto-extend spoke to parent road or outer avenue
-    if (
-      tryExtendEndpointToParentRoad(
-        spokeEnd,
-        dir,
-        sharedRoadEdges,
-        boundary,
-        roadGraph,
-        plan,
-      )
-    ) {
-      capEnd = false;
-    } else {
-      const avHit = snapEndpointToOuterAvenue(spokeEnd, dir, outerAvenues, plan);
-      if (avHit) {
-        spokeEnd = avHit;
-        capEnd = false;
-      } else if (distToPolygonBoundary(spokeEnd, boundary) >= 1.55) {
-        plan.culDeSacs.push({ center: spokeEnd.clone(), radius: 0.92, kind: 'thin' });
-      }
-    }
-
-    plan.roads.push({
-      points: [spokeStart, spokeEnd],
-      kind: 'thin',
-      capStart: false,
-      capEnd,
-    });
-  }
-
-  return true;
 }

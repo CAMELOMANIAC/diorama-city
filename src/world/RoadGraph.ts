@@ -1,5 +1,14 @@
 import * as THREE from 'three';
-import { distToSegment2D, segmentsProperlyIntersect } from './GeometryUtils';
+import {
+  distToSegment2D,
+  segmentIntersection2D,
+  segmentsProperlyIntersect,
+} from './GeometryUtils';
+import {
+  buildPlanarNetworkMeshes,
+  PlanarRoadNetwork,
+  RoadMeshMaterials,
+} from './RoadMeshBuilder';
 
 export interface RoadSample {
   t: number;
@@ -38,17 +47,54 @@ export interface RoadSnapHit {
   distToEdge: number;
 }
 
+export interface RoadSnapSegmentRef {
+  segmentId: string;
+  t: number;
+  tangent: THREE.Vector2;
+}
+
+export interface RoadSnapNode {
+  id: string;
+  districtId: string | null;
+  pos: THREE.Vector2;
+  kind: 'junction' | 'corner' | 'endpoint';
+  onSegments: RoadSnapSegmentRef[];
+}
+
+export interface RoadCenterSnapHit {
+  segmentId: string;
+  t: number;
+  point: THREE.Vector2;
+  tangent: THREE.Vector2;
+  isNode: boolean;
+  nodeId?: string;
+  onSegments: RoadSnapSegmentRef[];
+  dist: number;
+}
+
+export interface ExternalJunctionRecord {
+  districtId: string;
+  segmentId: string;
+  t: number;
+  side: 1 | -1;
+  pos: THREE.Vector2;
+  branchDir: THREE.Vector2;
+  branchWidth: number;
+  branchSidewalk: number;
+}
+
 export class RoadGraph {
   public readonly root = new THREE.Group();
   public readonly segments: RoadSegment[] = [];
   public readonly roundabouts: RoundaboutSpec[] = [];
+  public readonly snapNodes: RoadSnapNode[] = [];
+  public readonly externalJunctions: ExternalJunctionRecord[] = [];
 
   private readonly districtGroups = new Map<string, THREE.Group>();
   private readonly baseGroup = new THREE.Group();
 
   private readonly asphaltMat: THREE.MeshStandardMaterial;
   private readonly solidAsphaltMat: THREE.MeshStandardMaterial;
-  private readonly thinAsphaltMat: THREE.MeshStandardMaterial;
   private readonly sidewalkMat: THREE.MeshStandardMaterial;
   private readonly grassMat: THREE.MeshStandardMaterial;
   private readonly dashRingMat: THREE.MeshStandardMaterial;
@@ -71,14 +117,6 @@ export class RoadGraph {
       color: 0x53565f,
       roughness: 0.92,
       metalness: 0.02,
-      polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1,
-    });
-    this.thinAsphaltMat = new THREE.MeshStandardMaterial({
-      color: 0x626670,
-      roughness: 0.93,
-      metalness: 0.01,
       polygonOffset: true,
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1,
@@ -162,8 +200,8 @@ export class RoadGraph {
     const sidewalkY = 0.06 + microY * 0.5;
     const asphaltY = 0.095 + microY;
 
-    const roadMat = noDash ? this.thinAsphaltMat : this.asphaltMat;
-    const capRoadMat = noDash ? this.thinAsphaltMat : this.solidAsphaltMat;
+    const roadMat = noDash ? this.solidAsphaltMat : this.asphaltMat;
+    const capRoadMat = this.solidAsphaltMat;
 
     const sidewalkMesh = this.buildRibbonMesh(
       curve,
@@ -240,6 +278,28 @@ export class RoadGraph {
       samples,
     };
     this.segments.push(seg);
+
+    if (!closed && samples.length >= 2) {
+      const s0 = samples[0];
+      const s1 = samples[samples.length - 1];
+      this.snapNodes.push(
+        {
+          id: `sn-${this.nextId++}`,
+          districtId: options.districtId,
+          pos: s0.point.clone(),
+          kind: 'endpoint',
+          onSegments: [{ segmentId: seg.id, t: 0, tangent: s0.tangent.clone() }],
+        },
+        {
+          id: `sn-${this.nextId++}`,
+          districtId: options.districtId,
+          pos: s1.point.clone(),
+          kind: 'endpoint',
+          onSegments: [{ segmentId: seg.id, t: 1, tangent: s1.tangent.clone() }],
+        },
+      );
+    }
+
     return seg;
   }
 
@@ -299,193 +359,171 @@ export class RoadGraph {
     });
   }
 
-  /**
-   * Builds a clean flared T-junction asphalt fillet + sidewalk apron + white crosswalk dashes
-   * where a side street branches perpendicularly out of an existing road.
-   * Returns the exact world point where the side street's dashed ribbon should begin.
-   */
-  public addTJunctionApron(params: {
-    districtId: string;
-    roadCenterPt: THREE.Vector2;
-    tangent: THREE.Vector2;
-    inwardNormal: THREE.Vector2;
-    parentWidth: number;
-    parentSidewalk: number;
-    branchWidth: number;
-    branchSidewalk: number;
-  }): THREE.Vector2 {
-    const {
-      districtId,
-      roadCenterPt,
-      tangent,
-      inwardNormal,
-      parentWidth,
-      parentSidewalk,
-      branchWidth,
-      branchSidewalk,
-    } = params;
-
-    const targetGroup = this.getTargetGroup(districtId);
-    const parentHalfW = parentWidth * 0.5;
-    const parentTotalHalf = parentHalfW + parentSidewalk;
-    const branchHalfW = branchWidth * 0.5;
-    const branchTotalHalf = branchHalfW + branchSidewalk;
-    const filletR = 0.65;
-
-    const vBase = 0.22; // Stops just clear of parent road's dashed centerline
-    const vParentEdge = parentHalfW;
-    const vBranchStart = parentTotalHalf + filletR;
-
-    // Helper to map local (u along tangent, v along inwardNormal) -> world XZ
-    const toWorld = (u: number, v: number): [number, number] => [
-      roadCenterPt.x + tangent.x * u + inwardNormal.x * v,
-      roadCenterPt.y + tangent.y * u + inwardNormal.y * v,
-    ];
-
-    // Build flared flat polygon mesh from local (u, v) ring
-    const buildApronMesh = (
-      uvRing: [number, number][],
-      y: number,
-      material: THREE.Material,
-    ): THREE.Mesh => {
-      const shape = new THREE.Shape();
-      const [x0, z0] = toWorld(uvRing[0][0], uvRing[0][1]);
-      shape.moveTo(x0, -z0);
-      for (let i = 1; i < uvRing.length; i++) {
-        const [x, z] = toWorld(uvRing[i][0], uvRing[i][1]);
-        shape.lineTo(x, -z);
-      }
-      shape.closePath();
-      const geo = new THREE.ShapeGeometry(shape);
-      geo.rotateX(-Math.PI / 2);
-      const mesh = new THREE.Mesh(geo, material);
-      mesh.position.y = y;
-      mesh.receiveShadow = true;
-      return mesh;
+  public getMaterials(): RoadMeshMaterials {
+    return {
+      sidewalkMat: this.sidewalkMat,
+      dashedAsphaltMat: this.asphaltMat,
+      solidAsphaltMat: this.solidAsphaltMat,
+      grassMat: this.grassMat,
+      dashRingMat: this.dashRingMat,
     };
+  }
 
-    // 1. Concave curved street-corner fillets on left & right curb corners
-    const arcSteps = 6;
-    const asphaltRing: [number, number][] = [
-      [-(branchHalfW + filletR), vBase],
-      [branchHalfW + filletR, vBase],
-    ];
-    // Right concave fillet from (branchHalfW + filletR, vParentEdge) -> (branchHalfW, vBranchStart)
-    for (let i = 0; i <= arcSteps; i++) {
-      const ang = (i / arcSteps) * (Math.PI * 0.5);
-      const u = branchHalfW + filletR * (1 - Math.sin(ang));
-      const v = vParentEdge + (vBranchStart - vParentEdge) * (1 - Math.cos(ang));
-      asphaltRing.push([u, v]);
-    }
-    // Left concave fillet from (-branchHalfW, vBranchStart) -> (-(branchHalfW + filletR), vParentEdge)
-    for (let i = arcSteps; i >= 0; i--) {
-      const ang = (i / arcSteps) * (Math.PI * 0.5);
-      const u = -(branchHalfW + filletR * (1 - Math.sin(ang)));
-      const v = vParentEdge + (vBranchStart - vParentEdge) * (1 - Math.cos(ang));
-      asphaltRing.push([u, v]);
-    }
-
-    // 2. Concave flared sidewalk backing underneath the apron
-    const swRing: [number, number][] = [
-      [-(branchTotalHalf + filletR), vParentEdge],
-      [branchTotalHalf + filletR, vParentEdge],
-    ];
-    for (let i = 0; i <= arcSteps; i++) {
-      const ang = (i / arcSteps) * (Math.PI * 0.5);
-      const u = branchTotalHalf + filletR * (1 - Math.sin(ang));
-      const v = vParentEdge + (vBranchStart - vParentEdge) * (1 - Math.cos(ang));
-      swRing.push([u, v]);
-    }
-    for (let i = arcSteps; i >= 0; i--) {
-      const ang = (i / arcSteps) * (Math.PI * 0.5);
-      const u = -(branchTotalHalf + filletR * (1 - Math.sin(ang)));
-      const v = vParentEdge + (vBranchStart - vParentEdge) * (1 - Math.cos(ang));
-      swRing.push([u, v]);
-    }
-
-    targetGroup.add(
-      buildApronMesh(swRing, 0.064, this.sidewalkMat),
-      buildApronMesh(asphaltRing, 0.104, this.solidAsphaltMat),
+  /**
+   * Commits a planar road network (nodes, edges, roundabouts) into the 3D scene
+   * and registers its drivable/snappable segments and roundabouts in the graph.
+   */
+  public commitPlanarNetwork(districtId: string, network: PlanarRoadNetwork): RoadSegment[] {
+    const targetGroup = this.getTargetGroup(districtId);
+    const { group, nextLayerIndex } = buildPlanarNetworkMeshes(
+      network,
+      this.getMaterials(),
+      this.layerOffsetIndex,
     );
+    this.layerOffsetIndex = nextLayerIndex;
+    targetGroup.add(group);
 
-    // 3. Subtle white dashed crosswalk / entrance markings at the side street mouth
-    const dashCount = 3;
-    const dashW = 0.24;
-    const dashLen = 0.32;
-    const dashV = parentTotalHalf + 0.18;
-    const usableW = branchWidth * 0.72;
-    const yaw = -Math.atan2(tangent.y, tangent.x);
-
-    for (let i = 0; i < dashCount; i++) {
-      const u = ((i + 0.5) / dashCount - 0.5) * usableW;
-      const [wx, wz] = toWorld(u, dashV);
-      const dashGeo = new THREE.PlaneGeometry(dashW, dashLen);
-      dashGeo.rotateX(-Math.PI / 2);
-      const dash = new THREE.Mesh(dashGeo, this.dashRingMat);
-      dash.position.set(wx, 0.108, wz);
-      dash.rotation.y = yaw;
-      targetGroup.add(dash);
+    for (const rb of network.roundabouts) {
+      this.roundabouts.push({
+        districtId,
+        center: rb.center.clone(),
+        outerRadius: rb.outerRadius,
+        islandRadius: rb.islandRadius,
+        totalRadius: rb.outerRadius + 0.5,
+      });
     }
 
-    // Return exact start point for the branch street ribbon (slight 0.06m overlap for seamlessness)
-    const [startX, startZ] = toWorld(0, vBranchStart - 0.06);
-    return new THREE.Vector2(startX, startZ);
-  }
+    const createdSegments: RoadSegment[] = [];
+    const edgeToSeg = new Map<string, RoadSegment>();
+    const tmpP = new THREE.Vector3();
+    const tmpT = new THREE.Vector3();
 
-  /**
-   * Adds a charming rounded cul-de-sac turnaround bulb at the end of a residential access road.
-   */
-  public addCulDeSacBulb(
-    center: THREE.Vector2,
-    asphaltRadius: number,
-    sidewalkMargin: number,
-    districtId: string,
-  ): void {
-    const targetGroup = this.getTargetGroup(districtId);
+    for (const edge of network.edges) {
+      const clean = this.sanitizePoints(
+        edge.points.map((p) => new THREE.Vector3(p.x, 0, p.y)),
+        false,
+        0.3,
+      );
+      if (clean.length < 2) continue;
 
-    const swGeo = new THREE.CircleGeometry(asphaltRadius + sidewalkMargin, 22);
-    swGeo.rotateX(-Math.PI / 2);
-    const sw = new THREE.Mesh(swGeo, this.sidewalkMat);
-    sw.position.set(center.x, 0.062, center.y);
-    sw.receiveShadow = true;
+      const ctrlPts =
+        clean.length === 2
+          ? [clean[0].clone(), clean[0].clone().lerp(clean[1], 0.5), clean[1].clone()]
+          : clean;
+      const curve = new THREE.CatmullRomCurve3(ctrlPts, false, 'centripetal', 0.5);
+      const totalLen = curve.getLength();
+      if (totalLen < 1.0) continue;
 
-    const asphaltGeo = new THREE.CircleGeometry(asphaltRadius, 22);
-    asphaltGeo.rotateX(-Math.PI / 2);
-    const asphalt = new THREE.Mesh(asphaltGeo, this.solidAsphaltMat);
-    asphalt.position.set(center.x, 0.098, center.y);
-    asphalt.receiveShadow = true;
+      const sampleCount = Math.max(12, Math.ceil(totalLen / 0.6));
+      const samples: RoadSample[] = [];
+      for (let i = 0; i <= sampleCount; i++) {
+        const t = i / sampleCount;
+        curve.getPointAt(t, tmpP);
+        curve.getTangentAt(t, tmpT);
+        tmpT.y = 0;
+        if (tmpT.lengthSq() < 1e-6) tmpT.set(1, 0, 0);
+        else tmpT.normalize();
+        samples.push({
+          t,
+          point: new THREE.Vector2(tmpP.x, tmpP.z),
+          tangent: new THREE.Vector2(tmpT.x, tmpT.z),
+          rightNormal: new THREE.Vector2(-tmpT.z, tmpT.x),
+        });
+      }
 
-    targetGroup.add(sw, asphalt);
-  }
+      const seg: RoadSegment = {
+        id: `road-${this.nextId++}`,
+        districtId,
+        curve,
+        closed: false,
+        width: edge.width,
+        sidewalkMargin: edge.sidewalk,
+        totalHalfWidth: edge.width * 0.5 + edge.sidewalk,
+        samples,
+      };
+      this.segments.push(seg);
+      createdSegments.push(seg);
+      edgeToSeg.set(edge.id, seg);
+    }
 
-  /**
-   * Places a clean solid-asphalt intersection patch where two internal roads cross or T-meet,
-   * masking overlapped center dashes for crisp architectural intersections.
-   */
-  public addIntersectionPatch(
-    center: THREE.Vector2,
-    roadWidth: number,
-    yawRadians: number,
-    districtId: string,
-  ): void {
-    const targetGroup = this.getTargetGroup(districtId);
-    const patchSize = roadWidth + 0.36;
+    // Register snap nodes and external junction records for centerline/node snapping
+    const incidentMap = new Map<string, { edge: (typeof network.edges)[number]; isFrom: boolean }[]>();
+    for (const n of network.nodes) incidentMap.set(n.id, []);
+    for (const e of network.edges) {
+      incidentMap.get(e.fromId)?.push({ edge: e, isFrom: true });
+      incidentMap.get(e.toId)?.push({ edge: e, isFrom: false });
+    }
 
-    const swGeo = new THREE.PlaneGeometry(patchSize + 0.85, patchSize + 0.85);
-    swGeo.rotateX(-Math.PI / 2);
-    const sw = new THREE.Mesh(swGeo, this.sidewalkMat);
-    sw.position.set(center.x, 0.063, center.y);
-    sw.rotation.y = yawRadians;
-    sw.receiveShadow = true;
+    for (const node of network.nodes) {
+      const inc = incidentMap.get(node.id) ?? [];
+      if (inc.length === 0) continue;
 
-    const patchGeo = new THREE.PlaneGeometry(patchSize, patchSize);
-    patchGeo.rotateX(-Math.PI / 2);
-    const patch = new THREE.Mesh(patchGeo, this.solidAsphaltMat);
-    patch.position.set(center.x, 0.109, center.y);
-    patch.rotation.y = yawRadians;
-    patch.receiveShadow = true;
+      const onSegments: RoadSnapSegmentRef[] = [];
+      for (const item of inc) {
+        const seg = edgeToSeg.get(item.edge.id);
+        if (!seg) continue;
+        const sample = item.isFrom ? seg.samples[0] : seg.samples[seg.samples.length - 1];
+        onSegments.push({
+          segmentId: seg.id,
+          t: item.isFrom ? 0 : 1,
+          tangent: sample.tangent.clone(),
+        });
+      }
 
-    targetGroup.add(sw, patch);
+      if (node.kind === 'external_attach' && node.externalAttach) {
+        const att = node.externalAttach;
+        onSegments.push({
+          segmentId: att.segmentId,
+          t: att.t,
+          tangent: att.tangent.clone(),
+        });
+        this.snapNodes.push({
+          id: `sn-${this.nextId++}`,
+          districtId,
+          pos: node.pos.clone(),
+          kind: 'junction',
+          onSegments,
+        });
+
+        for (const item of inc) {
+          const pts = item.edge.points;
+          if (pts.length < 2) continue;
+          const dir = item.isFrom
+            ? pts[1].clone().sub(pts[0])
+            : pts[pts.length - 2].clone().sub(pts[pts.length - 1]);
+          if (dir.lengthSq() < 1e-6) continue;
+          dir.normalize();
+          this.externalJunctions.push({
+            districtId,
+            segmentId: att.segmentId,
+            t: att.t,
+            side: att.side,
+            pos: att.centerPoint.clone(),
+            branchDir: dir,
+            branchWidth: item.edge.width,
+            branchSidewalk: item.edge.sidewalk,
+          });
+        }
+      } else if (node.kind === 'internal' && inc.length >= 2) {
+        this.snapNodes.push({
+          id: `sn-${this.nextId++}`,
+          districtId,
+          pos: node.pos.clone(),
+          kind: inc.length >= 3 ? 'junction' : 'corner',
+          onSegments,
+        });
+      } else if (node.kind === 'culdesac') {
+        this.snapNodes.push({
+          id: `sn-${this.nextId++}`,
+          districtId,
+          pos: node.pos.clone(),
+          kind: 'endpoint',
+          onSegments,
+        });
+      }
+    }
+
+    return createdSegments;
   }
 
   /**
@@ -547,6 +585,230 @@ export class RoadGraph {
     }
 
     return { centerPoint, edgePoint, tangent, outwardNormal };
+  }
+
+  /**
+   * Finds the closest road vertex (junction/corner/endpoint) or road centerline point.
+   */
+  public findRoadCenterSnap(
+    worldPt: THREE.Vector2,
+    nodeThreshold = 1.65,
+    lineThreshold = 2.6,
+  ): RoadCenterSnapHit | null {
+    const nodePriority = (kind: RoadSnapNode['kind']): number =>
+      kind === 'junction' ? 3 : kind === 'corner' ? 2 : 1;
+
+    let bestNode: RoadSnapNode | null = null;
+    let bestNodeDist = nodeThreshold;
+
+    for (const sn of this.snapNodes) {
+      const d = worldPt.distanceTo(sn.pos);
+      if (d <= nodeThreshold) {
+        if (
+          !bestNode ||
+          d < bestNodeDist - 0.35 ||
+          (Math.abs(d - bestNodeDist) <= 0.35 &&
+            nodePriority(sn.kind) > nodePriority(bestNode.kind))
+        ) {
+          bestNode = sn;
+          bestNodeDist = d;
+        }
+      }
+    }
+
+    const collectNodeHit = (node: RoadSnapNode, dist: number): RoadCenterSnapHit => {
+      const merged = new Map<string, RoadSnapSegmentRef>();
+      for (const other of this.snapNodes) {
+        if (other.pos.distanceTo(node.pos) <= 0.35) {
+          for (const ref of other.onSegments) {
+            if (!merged.has(ref.segmentId)) {
+              merged.set(ref.segmentId, {
+                segmentId: ref.segmentId,
+                t: ref.t,
+                tangent: ref.tangent.clone(),
+              });
+            }
+          }
+        }
+      }
+      const onSegments = Array.from(merged.values());
+      const primary = onSegments[0] ?? node.onSegments[0];
+      return {
+        segmentId: primary.segmentId,
+        t: primary.t,
+        point: node.pos.clone(),
+        tangent: primary.tangent.clone(),
+        isNode: true,
+        nodeId: node.id,
+        onSegments,
+        dist,
+      };
+    };
+
+    if (bestNode) {
+      return collectNodeHit(bestNode, bestNodeDist);
+    }
+
+    let bestSeg: RoadSegment | null = null;
+    let bestT = 0;
+    let bestPt: THREE.Vector2 | null = null;
+    let bestTan: THREE.Vector2 | null = null;
+    let bestDist = lineThreshold;
+    const tmpP = new THREE.Vector3();
+
+    for (const seg of this.segments) {
+      let closestIdx = 0;
+      let closestSq = Infinity;
+      for (let i = 0; i < seg.samples.length; i++) {
+        const dSq = seg.samples[i].point.distanceToSquared(worldPt);
+        if (dSq < closestSq) {
+          closestSq = dSq;
+          closestIdx = i;
+        }
+      }
+
+      let lo = seg.samples[Math.max(0, closestIdx - 1)].t;
+      let hi = seg.samples[Math.min(seg.samples.length - 1, closestIdx + 1)].t;
+      for (let iter = 0; iter < 6; iter++) {
+        const m1 = lo + (hi - lo) / 3;
+        const m2 = hi - (hi - lo) / 3;
+        seg.curve.getPointAt(m1, tmpP);
+        const d1 = (tmpP.x - worldPt.x) ** 2 + (tmpP.z - worldPt.y) ** 2;
+        seg.curve.getPointAt(m2, tmpP);
+        const d2 = (tmpP.x - worldPt.x) ** 2 + (tmpP.z - worldPt.y) ** 2;
+        if (d1 < d2) hi = m2;
+        else lo = m1;
+      }
+
+      const tBest = (lo + hi) * 0.5;
+      const center3 = seg.curve.getPointAt(tBest);
+      const tan3 = seg.curve.getTangentAt(tBest);
+      tan3.y = 0;
+      if (tan3.lengthSq() < 1e-6) tan3.set(1, 0, 0);
+      else tan3.normalize();
+
+      const pt = new THREE.Vector2(center3.x, center3.z);
+      const d = worldPt.distanceTo(pt);
+      if (d <= bestDist) {
+        bestDist = d;
+        bestSeg = seg;
+        bestT = tBest;
+        bestPt = pt;
+        bestTan = new THREE.Vector2(tan3.x, tan3.z);
+      }
+    }
+
+    if (!bestSeg || !bestPt || !bestTan) return null;
+
+    // If the centerline point sits right on a road node, snap cleanly to that node
+    for (const sn of this.snapNodes) {
+      if (sn.pos.distanceTo(bestPt) <= 0.45) {
+        return collectNodeHit(sn, worldPt.distanceTo(sn.pos));
+      }
+    }
+
+    return {
+      segmentId: bestSeg.id,
+      t: bestT,
+      point: bestPt,
+      tangent: bestTan,
+      isNode: false,
+      onSegments: [{ segmentId: bestSeg.id, t: bestT, tangent: bestTan.clone() }],
+      dist: bestDist,
+    };
+  }
+
+  /**
+   * Samples a smooth polyline directly along a road segment's centerline between tStart and tEnd.
+   */
+  public sampleRoadCenterArc(
+    segmentId: string,
+    tStart: number,
+    tEnd: number,
+    stepMeters = 1.3,
+  ): THREE.Vector2[] {
+    const seg = this.getSegmentById(segmentId);
+    if (!seg) return [];
+
+    const totalLen = seg.curve.getLength();
+    const arcLen = Math.abs(tEnd - tStart) * totalLen;
+    const steps = Math.max(2, Math.ceil(arcLen / stepMeters));
+    const pts: THREE.Vector2[] = [];
+    const tmpP = new THREE.Vector3();
+
+    for (let i = 0; i <= steps; i++) {
+      const t = THREE.MathUtils.lerp(tStart, tEnd, i / steps);
+      seg.curve.getPointAt(THREE.MathUtils.clamp(t, 0, 1), tmpP);
+      pts.push(new THREE.Vector2(tmpP.x, tmpP.z));
+    }
+    return pts;
+  }
+
+  /**
+   * Finds an external junction on the opposite side of `segmentId` near `t` for 4-way alignment.
+   */
+  public findOppositeJunction(
+    segmentId: string,
+    t: number,
+    side: 1 | -1,
+    maxWorldDist = 2.4,
+  ): ExternalJunctionRecord | null {
+    const seg = this.getSegmentById(segmentId);
+    if (!seg) return null;
+    const p3 = seg.curve.getPointAt(THREE.MathUtils.clamp(t, 0, 1));
+    const targetPt = new THREE.Vector2(p3.x, p3.z);
+
+    let best: ExternalJunctionRecord | null = null;
+    let bestD = maxWorldDist;
+    for (const rec of this.externalJunctions) {
+      if (rec.segmentId !== segmentId || rec.side !== -side) continue;
+      const d = rec.pos.distanceTo(targetPt);
+      if (d < bestD) {
+        bestD = d;
+        best = rec;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Returns true if segment [a, b] crosses any road centerline in its strict interior
+   * (ignoring endpoints sitting cleanly on road centerlines).
+   */
+  public segmentCrossesRoadCenterline(a: THREE.Vector2, b: THREE.Vector2): boolean {
+    const len = a.distanceTo(b);
+    if (len < 0.25) return false;
+
+    for (const seg of this.segments) {
+      for (let i = 0; i < seg.samples.length - 1; i++) {
+        const hit = segmentIntersection2D(
+          a,
+          b,
+          seg.samples[i].point,
+          seg.samples[i + 1].point,
+          1e-3,
+        );
+        if (hit && hit.point.distanceTo(a) > 0.45 && hit.point.distanceTo(b) > 0.45) {
+          return true;
+        }
+      }
+    }
+
+    if (len > 2.0) {
+      const probe = new THREE.Vector2();
+      for (const u of [0.25, 0.5, 0.75]) {
+        probe.lerpVectors(a, b, u);
+        for (const seg of this.segments) {
+          for (let i = 0; i < seg.samples.length - 1; i++) {
+            if (distToSegment2D(probe, seg.samples[i].point, seg.samples[i + 1].point) < 0.35) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+
+    return false;
   }
 
   /**
@@ -728,6 +990,16 @@ export class RoadGraph {
     for (let i = this.roundabouts.length - 1; i >= 0; i--) {
       if (this.roundabouts[i].districtId === districtId) {
         this.roundabouts.splice(i, 1);
+      }
+    }
+    for (let i = this.snapNodes.length - 1; i >= 0; i--) {
+      if (this.snapNodes[i].districtId === districtId) {
+        this.snapNodes.splice(i, 1);
+      }
+    }
+    for (let i = this.externalJunctions.length - 1; i >= 0; i--) {
+      if (this.externalJunctions[i].districtId === districtId) {
+        this.externalJunctions.splice(i, 1);
       }
     }
   }
