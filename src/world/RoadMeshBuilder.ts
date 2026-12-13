@@ -712,6 +712,32 @@ function buildFourWayAttachRing(
   return { ring, mouthCenter: sampled.pos, mouthDir };
 }
 
+function addCrosswalkDashes(
+  group: THREE.Group,
+  mouthCenter: THREE.Vector2,
+  mouthDir: THREE.Vector2,
+  roadWidth: number,
+  dashRingMat: THREE.Material,
+): void {
+  const dashCount = 3;
+  const dashW = 0.22;
+  const dashLen = 0.3;
+  const crossTan = new THREE.Vector2(-mouthDir.y, mouthDir.x);
+  const yaw = -Math.atan2(crossTan.y, crossTan.x);
+  const usableW = roadWidth * 0.72;
+  const dashCenter = mouthCenter.clone().addScaledVector(mouthDir, -0.22);
+  for (let i = 0; i < dashCount; i++) {
+    const offset = ((i + 0.5) / dashCount - 0.5) * usableW;
+    const pos = dashCenter.clone().addScaledVector(crossTan, offset);
+    const dashGeo = new THREE.PlaneGeometry(dashW, dashLen);
+    dashGeo.rotateX(-Math.PI / 2);
+    const dash = new THREE.Mesh(dashGeo, dashRingMat);
+    dash.position.set(pos.x, 0.106, pos.y);
+    dash.rotation.y = yaw;
+    group.add(dash);
+  }
+}
+
 export function buildPlanarNetworkMeshes(
   network: PlanarRoadNetwork,
   materials: RoadMeshMaterials,
@@ -790,23 +816,13 @@ export function buildPlanarNetworkMeshes(
 
         // Subtle crosswalk dashes at the entrance mouth for avenues
         if (info.edge.tier === 'avenue') {
-          const dashCount = 3;
-          const dashW = 0.22;
-          const dashLen = 0.30;
-          const crossTan = new THREE.Vector2(-roadApron.mouthDir.y, roadApron.mouthDir.x);
-          const yaw = -Math.atan2(crossTan.y, crossTan.x);
-          const usableW = info.edge.width * 0.72;
-          const dashCenter = roadApron.mouthCenter.clone().addScaledVector(roadApron.mouthDir, -0.22);
-          for (let i = 0; i < dashCount; i++) {
-            const offset = ((i + 0.5) / dashCount - 0.5) * usableW;
-            const pos = dashCenter.clone().addScaledVector(crossTan, offset);
-            const dashGeo = new THREE.PlaneGeometry(dashW, dashLen);
-            dashGeo.rotateX(-Math.PI / 2);
-            const dash = new THREE.Mesh(dashGeo, materials.dashRingMat);
-            dash.position.set(pos.x, 0.106, pos.y);
-            dash.rotation.y = yaw;
-            group.add(dash);
-          }
+          addCrosswalkDashes(
+            group,
+            roadApron.mouthCenter,
+            roadApron.mouthDir,
+            info.edge.width,
+            materials.dashRingMat,
+          );
         }
       }
       continue;
@@ -844,6 +860,19 @@ export function buildPlanarNetworkMeshes(
     const roadMesh = buildShapeMeshFromXZ(roadRing, 0.098, materials.solidAsphaltMat, true);
     if (swMesh) group.add(swMesh);
     if (roadMesh) group.add(roadMesh);
+
+    if (list.length >= 3 && list.some((i) => i.edge.tier === 'arterial')) {
+      for (const info of list) {
+        if (info.edge.tier !== 'avenue') continue;
+        const sb = setbacks.get(info.edge.id)!;
+        const distFromNode = info.isFromEnd ? sb.start : sb.end;
+        const sampler = edgeSamplers.get(info.edge.id)!;
+        const evalDist = info.isFromEnd ? distFromNode : sampler.totalLen - distFromNode;
+        const sampled = evalPolylineAtDist(sampler, evalDist);
+        const mouthDir = info.isFromEnd ? sampled.dir.clone() : sampled.dir.clone().negate();
+        addCrosswalkDashes(group, sampled.pos, mouthDir, info.edge.width, materials.dashRingMat);
+      }
+    }
   }
 
   // 3. Roundabouts

@@ -1,13 +1,17 @@
 import * as THREE from 'three';
 import {
   distToSegment2D,
+  projectPointToSegment2D,
   segmentIntersection2D,
   segmentsProperlyIntersect,
 } from './GeometryUtils';
 import {
   buildPlanarNetworkMeshes,
+  PlanarEdge,
+  PlanarNode,
   PlanarRoadNetwork,
   RoadMeshMaterials,
+  RoadTier,
 } from './RoadMeshBuilder';
 
 export interface RoadSample {
@@ -83,6 +87,21 @@ export interface ExternalJunctionRecord {
   branchSidewalk: number;
 }
 
+interface StoredRoadPolyline {
+  id: string;
+  districtId: string | null;
+  points: THREE.Vector2[];
+  tier: RoadTier;
+  width: number;
+  sidewalk: number;
+  hasDash: boolean;
+  closed: boolean;
+  culDeSacStart?: boolean;
+  culDeSacEnd?: boolean;
+  roundaboutPortStart?: boolean;
+  roundaboutPortEnd?: boolean;
+}
+
 export class RoadGraph {
   public readonly root = new THREE.Group();
   public readonly segments: RoadSegment[] = [];
@@ -90,8 +109,9 @@ export class RoadGraph {
   public readonly snapNodes: RoadSnapNode[] = [];
   public readonly externalJunctions: ExternalJunctionRecord[] = [];
 
-  private readonly districtGroups = new Map<string, THREE.Group>();
-  private readonly baseGroup = new THREE.Group();
+  private readonly storedPolylines: StoredRoadPolyline[] = [];
+  private readonly globalRoadGroup = new THREE.Group();
+  private lastGlobalNetwork: PlanarRoadNetwork = { nodes: [], edges: [], roundabouts: [] };
 
   private readonly asphaltMat: THREE.MeshStandardMaterial;
   private readonly solidAsphaltMat: THREE.MeshStandardMaterial;
@@ -100,7 +120,6 @@ export class RoadGraph {
   private readonly dashRingMat: THREE.MeshStandardMaterial;
 
   private nextId = 1;
-  private layerOffsetIndex = 0;
 
   constructor(sidewalkMat: THREE.MeshStandardMaterial, asphaltMat: THREE.MeshStandardMaterial) {
     this.sidewalkMat = sidewalkMat;
@@ -130,18 +149,7 @@ export class RoadGraph {
       roughness: 0.85,
     });
 
-    this.root.add(this.baseGroup);
-  }
-
-  private getTargetGroup(districtId: string | null): THREE.Group {
-    if (!districtId) return this.baseGroup;
-    let group = this.districtGroups.get(districtId);
-    if (!group) {
-      group = new THREE.Group();
-      this.districtGroups.set(districtId, group);
-      this.root.add(group);
-    }
-    return group;
+    this.root.add(this.globalRoadGroup);
   }
 
   private sanitizePoints(points: THREE.Vector3[], closed: boolean, minSpacing = 0.65): THREE.Vector3[] {
@@ -174,9 +182,6 @@ export class RoadGraph {
     const width = options.width ?? 2.6;
     const sidewalkMargin = options.sidewalkMargin ?? 0.45;
     const totalHalfWidth = width * 0.5 + sidewalkMargin;
-    const dashRepeat = options.dashRepeat ?? 2.4;
-    const capStart = options.capStart ?? true;
-    const capEnd = options.capEnd ?? true;
     const noDash = options.noDash ?? false;
 
     const clean = this.sanitizePoints(points, closed);
@@ -191,57 +196,6 @@ export class RoadGraph {
     const curve = new THREE.CatmullRomCurve3(ctrlPts, closed, 'centripetal', 0.5);
     const totalLen = curve.getLength();
     if (totalLen < 1.0) return null;
-
-    const divisions = Math.max(16, Math.min(140, Math.ceil(totalLen * 2.5)));
-    const targetGroup = this.getTargetGroup(options.districtId);
-
-    this.layerOffsetIndex = (this.layerOffsetIndex + 1) % 30;
-    const microY = this.layerOffsetIndex * 0.0004;
-    const sidewalkY = 0.06 + microY * 0.5;
-    const asphaltY = 0.095 + microY;
-
-    const roadMat = noDash ? this.solidAsphaltMat : this.asphaltMat;
-    const capRoadMat = this.solidAsphaltMat;
-
-    const sidewalkMesh = this.buildRibbonMesh(
-      curve,
-      totalHalfWidth * 2,
-      sidewalkY,
-      divisions,
-      this.sidewalkMat,
-      dashRepeat,
-    );
-    const asphaltMesh = this.buildRibbonMesh(
-      curve,
-      width,
-      asphaltY,
-      divisions,
-      roadMat,
-      dashRepeat,
-    );
-
-    targetGroup.add(sidewalkMesh, asphaltMesh);
-
-    if (!closed) {
-      const ends: THREE.Vector3[] = [];
-      if (capStart) ends.push(ctrlPts[0]);
-      if (capEnd) ends.push(ctrlPts[ctrlPts.length - 1]);
-      for (const endPt of ends) {
-        const swCapGeo = new THREE.CircleGeometry(totalHalfWidth, 18);
-        swCapGeo.rotateX(-Math.PI / 2);
-        const swCap = new THREE.Mesh(swCapGeo, this.sidewalkMat);
-        swCap.position.set(endPt.x, sidewalkY - 0.001, endPt.z);
-        swCap.receiveShadow = true;
-
-        const roadCapGeo = new THREE.CircleGeometry(width * 0.5, 18);
-        roadCapGeo.rotateX(-Math.PI / 2);
-        const roadCap = new THREE.Mesh(roadCapGeo, capRoadMat);
-        roadCap.position.set(endPt.x, asphaltY - 0.001, endPt.z);
-        roadCap.receiveShadow = true;
-
-        targetGroup.add(swCap, roadCap);
-      }
-    }
 
     // Dense samples (~0.6m spacing) for accurate snapping & road-hugging arc tracing
     const sampleCount = Math.max(24, Math.ceil(totalLen / 0.6));
@@ -279,26 +233,25 @@ export class RoadGraph {
     };
     this.segments.push(seg);
 
-    if (!closed && samples.length >= 2) {
-      const s0 = samples[0];
-      const s1 = samples[samples.length - 1];
-      this.snapNodes.push(
-        {
-          id: `sn-${this.nextId++}`,
-          districtId: options.districtId,
-          pos: s0.point.clone(),
-          kind: 'endpoint',
-          onSegments: [{ segmentId: seg.id, t: 0, tangent: s0.tangent.clone() }],
-        },
-        {
-          id: `sn-${this.nextId++}`,
-          districtId: options.districtId,
-          pos: s1.point.clone(),
-          kind: 'endpoint',
-          onSegments: [{ segmentId: seg.id, t: 1, tangent: s1.tangent.clone() }],
-        },
-      );
+    // Sample smooth ~2.0m polyline for unified global planar mesh generation
+    const polySteps = Math.max(2, Math.ceil(totalLen / 2.0));
+    const polyPts: THREE.Vector2[] = [];
+    for (let i = 0; i <= polySteps; i++) {
+      curve.getPointAt(i / polySteps, tmpP);
+      polyPts.push(new THREE.Vector2(tmpP.x, tmpP.z));
     }
+    const tier: RoadTier = width >= 2.4 ? 'arterial' : !noDash ? 'avenue' : 'local';
+    this.storedPolylines.push({
+      id: seg.id,
+      districtId: options.districtId,
+      points: polyPts,
+      tier,
+      width,
+      sidewalk: sidewalkMargin,
+      hasDash: !noDash,
+      closed,
+    });
+    this.rebuildGlobalMeshes();
 
     return seg;
   }
@@ -309,47 +262,7 @@ export class RoadGraph {
     islandRadius: number,
     districtId: string | null,
   ): void {
-    const targetGroup = this.getTargetGroup(districtId);
     const totalRadius = outerRadius + 0.5;
-
-    const swRing = new THREE.Mesh(
-      new THREE.CylinderGeometry(totalRadius, totalRadius, 0.06, 32),
-      this.sidewalkMat,
-    );
-    swRing.position.set(center.x, 0.032, center.y);
-    swRing.receiveShadow = true;
-
-    const asphaltDisc = new THREE.Mesh(
-      new THREE.CylinderGeometry(outerRadius, outerRadius, 0.105, 32),
-      this.solidAsphaltMat,
-    );
-    asphaltDisc.position.set(center.x, 0.056, center.y);
-    asphaltDisc.receiveShadow = true;
-
-    const midR = (outerRadius + islandRadius) * 0.52;
-    const dashRing = new THREE.Mesh(
-      new THREE.RingGeometry(midR - 0.06, midR + 0.06, 32),
-      this.dashRingMat,
-    );
-    dashRing.rotation.x = -Math.PI / 2;
-    dashRing.position.set(center.x, 0.114, center.y);
-
-    const islandCurb = new THREE.Mesh(
-      new THREE.CylinderGeometry(islandRadius, islandRadius + 0.08, 0.22, 24),
-      this.sidewalkMat,
-    );
-    islandCurb.position.set(center.x, 0.11, center.y);
-    islandCurb.castShadow = true;
-    islandCurb.receiveShadow = true;
-
-    const islandGrass = new THREE.Mesh(
-      new THREE.CylinderGeometry(islandRadius * 0.84, islandRadius * 0.86, 0.24, 24),
-      this.grassMat,
-    );
-    islandGrass.position.set(center.x, 0.12, center.y);
-    islandGrass.receiveShadow = true;
-
-    targetGroup.add(swRing, asphaltDisc, dashRing, islandCurb, islandGrass);
     this.roundabouts.push({
       districtId,
       center: center.clone(),
@@ -357,6 +270,7 @@ export class RoadGraph {
       islandRadius,
       totalRadius,
     });
+    this.rebuildGlobalMeshes();
   }
 
   public getMaterials(): RoadMeshMaterials {
@@ -369,20 +283,15 @@ export class RoadGraph {
     };
   }
 
+  public getGlobalNetworkSnapshot(): PlanarRoadNetwork {
+    return this.lastGlobalNetwork;
+  }
+
   /**
-   * Commits a planar road network (nodes, edges, roundabouts) into the 3D scene
-   * and registers its drivable/snappable segments and roundabouts in the graph.
+   * Commits a district's planned planar road network into global storage and
+   * rebuilds the entire city's unified planar road & junction meshes.
    */
   public commitPlanarNetwork(districtId: string, network: PlanarRoadNetwork): RoadSegment[] {
-    const targetGroup = this.getTargetGroup(districtId);
-    const { group, nextLayerIndex } = buildPlanarNetworkMeshes(
-      network,
-      this.getMaterials(),
-      this.layerOffsetIndex,
-    );
-    this.layerOffsetIndex = nextLayerIndex;
-    targetGroup.add(group);
-
     for (const rb of network.roundabouts) {
       this.roundabouts.push({
         districtId,
@@ -393,12 +302,17 @@ export class RoadGraph {
       });
     }
 
+    const nodeById = new Map<string, PlanarNode>();
+    for (const n of network.nodes) nodeById.set(n.id, n);
+
     const createdSegments: RoadSegment[] = [];
     const edgeToSeg = new Map<string, RoadSegment>();
     const tmpP = new THREE.Vector3();
     const tmpT = new THREE.Vector3();
 
     for (const edge of network.edges) {
+      const fromNode = nodeById.get(edge.fromId);
+      const toNode = nodeById.get(edge.toId);
       const clean = this.sanitizePoints(
         edge.points.map((p) => new THREE.Vector3(p.x, 0, p.y)),
         false,
@@ -444,86 +358,488 @@ export class RoadGraph {
       this.segments.push(seg);
       createdSegments.push(seg);
       edgeToSeg.set(edge.id, seg);
+
+      this.storedPolylines.push({
+        id: seg.id,
+        districtId,
+        points: edge.points.map((p) => p.clone()),
+        tier: edge.tier,
+        width: edge.width,
+        sidewalk: edge.sidewalk,
+        hasDash: edge.hasDash,
+        closed: false,
+        culDeSacStart: fromNode?.kind === 'culdesac',
+        culDeSacEnd: toNode?.kind === 'culdesac',
+        roundaboutPortStart: fromNode?.kind === 'roundabout_port',
+        roundaboutPortEnd: toNode?.kind === 'roundabout_port',
+      });
     }
 
-    // Register snap nodes and external junction records for centerline/node snapping
-    const incidentMap = new Map<string, { edge: (typeof network.edges)[number]; isFrom: boolean }[]>();
+    // Record external junction metadata for 4-way opposite-side alignment
+    const incidentMap = new Map<string, { edge: PlanarEdge; isFrom: boolean }[]>();
     for (const n of network.nodes) incidentMap.set(n.id, []);
     for (const e of network.edges) {
       incidentMap.get(e.fromId)?.push({ edge: e, isFrom: true });
       incidentMap.get(e.toId)?.push({ edge: e, isFrom: false });
     }
-
     for (const node of network.nodes) {
+      if (node.kind !== 'external_attach' || !node.externalAttach) continue;
+      const att = node.externalAttach;
       const inc = incidentMap.get(node.id) ?? [];
-      if (inc.length === 0) continue;
-
-      const onSegments: RoadSnapSegmentRef[] = [];
       for (const item of inc) {
-        const seg = edgeToSeg.get(item.edge.id);
-        if (!seg) continue;
-        const sample = item.isFrom ? seg.samples[0] : seg.samples[seg.samples.length - 1];
-        onSegments.push({
-          segmentId: seg.id,
-          t: item.isFrom ? 0 : 1,
-          tangent: sample.tangent.clone(),
-        });
-      }
-
-      if (node.kind === 'external_attach' && node.externalAttach) {
-        const att = node.externalAttach;
-        onSegments.push({
+        if (!edgeToSeg.has(item.edge.id)) continue;
+        const pts = item.edge.points;
+        if (pts.length < 2) continue;
+        const dir = item.isFrom
+          ? pts[1].clone().sub(pts[0])
+          : pts[pts.length - 2].clone().sub(pts[pts.length - 1]);
+        if (dir.lengthSq() < 1e-6) continue;
+        dir.normalize();
+        this.externalJunctions.push({
+          districtId,
           segmentId: att.segmentId,
           t: att.t,
-          tangent: att.tangent.clone(),
-        });
-        this.snapNodes.push({
-          id: `sn-${this.nextId++}`,
-          districtId,
-          pos: node.pos.clone(),
-          kind: 'junction',
-          onSegments,
-        });
-
-        for (const item of inc) {
-          const pts = item.edge.points;
-          if (pts.length < 2) continue;
-          const dir = item.isFrom
-            ? pts[1].clone().sub(pts[0])
-            : pts[pts.length - 2].clone().sub(pts[pts.length - 1]);
-          if (dir.lengthSq() < 1e-6) continue;
-          dir.normalize();
-          this.externalJunctions.push({
-            districtId,
-            segmentId: att.segmentId,
-            t: att.t,
-            side: att.side,
-            pos: att.centerPoint.clone(),
-            branchDir: dir,
-            branchWidth: item.edge.width,
-            branchSidewalk: item.edge.sidewalk,
-          });
-        }
-      } else if (node.kind === 'internal' && inc.length >= 2) {
-        this.snapNodes.push({
-          id: `sn-${this.nextId++}`,
-          districtId,
-          pos: node.pos.clone(),
-          kind: inc.length >= 3 ? 'junction' : 'corner',
-          onSegments,
-        });
-      } else if (node.kind === 'culdesac') {
-        this.snapNodes.push({
-          id: `sn-${this.nextId++}`,
-          districtId,
-          pos: node.pos.clone(),
-          kind: 'endpoint',
-          onSegments,
+          side: att.side,
+          pos: att.centerPoint.clone(),
+          branchDir: dir,
+          branchWidth: item.edge.width,
+          branchSidewalk: item.edge.sidewalk,
         });
       }
     }
 
+    this.rebuildGlobalMeshes();
     return createdSegments;
+  }
+
+  private rebuildGlobalMeshes(): void {
+    this.globalRoadGroup.traverse((obj) => {
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.Line) {
+        obj.geometry.dispose();
+      }
+    });
+    this.globalRoadGroup.clear();
+
+    const network = this.buildGlobalPlanarNetwork();
+    this.lastGlobalNetwork = network;
+
+    const { group } = buildPlanarNetworkMeshes(network, this.getMaterials(), 0);
+    this.globalRoadGroup.add(group);
+    this.rebuildSnapNodesFromNetwork(network);
+  }
+
+  private buildGlobalPlanarNetwork(): PlanarRoadNetwork {
+    interface GlobalAtomic {
+      polyId: string;
+      a: THREE.Vector2;
+      b: THREE.Vector2;
+      tier: RoadTier;
+      width: number;
+      sidewalk: number;
+      hasDash: boolean;
+      isStart: boolean;
+      isEnd: boolean;
+      culDeSacA: boolean;
+      culDeSacB: boolean;
+      rbPortA: boolean;
+      rbPortB: boolean;
+    }
+
+    const atomics: GlobalAtomic[] = [];
+    for (const poly of this.storedPolylines) {
+      const pts = poly.points;
+      if (pts.length < 2) continue;
+      const segCount = poly.closed ? pts.length : pts.length - 1;
+      for (let i = 0; i < segCount; i++) {
+        const a = pts[i];
+        const b = pts[(i + 1) % pts.length];
+        if (a.distanceTo(b) < 0.12) continue;
+        const isStart = !poly.closed && i === 0;
+        const isEnd = !poly.closed && i === segCount - 1;
+        atomics.push({
+          polyId: poly.id,
+          a: a.clone(),
+          b: b.clone(),
+          tier: poly.tier,
+          width: poly.width,
+          sidewalk: poly.sidewalk,
+          hasDash: poly.hasDash,
+          isStart,
+          isEnd,
+          culDeSacA: Boolean(isStart && poly.culDeSacStart),
+          culDeSacB: Boolean(isEnd && poly.culDeSacEnd),
+          rbPortA: Boolean(isStart && poly.roundaboutPortStart),
+          rbPortB: Boolean(isEnd && poly.roundaboutPortEnd),
+        });
+      }
+    }
+
+    if (atomics.length === 0) {
+      return {
+        nodes: [],
+        edges: [],
+        roundabouts: this.roundabouts.map((rb) => ({
+          center: rb.center.clone(),
+          outerRadius: rb.outerRadius,
+          islandRadius: rb.islandRadius,
+        })),
+      };
+    }
+
+    // 1. Snap open endpoints onto nearby segments of other polylines
+    const SNAP_TOL = 0.65;
+    for (let i = 0; i < atomics.length; i++) {
+      const seg = atomics[i];
+      for (const endKey of ['a', 'b'] as const) {
+        const isOpenEnd = endKey === 'a' ? seg.isStart : seg.isEnd;
+        const isRbPort = endKey === 'a' ? seg.rbPortA : seg.rbPortB;
+        if (!isOpenEnd || isRbPort) continue;
+
+        const pt = seg[endKey];
+        let bestDist = SNAP_TOL;
+        let bestPt: THREE.Vector2 | null = null;
+        for (let j = 0; j < atomics.length; j++) {
+          const other = atomics[j];
+          if (other.polyId === seg.polyId) continue;
+          const proj = projectPointToSegment2D(pt, other.a, other.b);
+          if (proj.dist < bestDist) {
+            bestDist = proj.dist;
+            if (proj.point.distanceTo(other.a) < 0.45) bestPt = other.a.clone();
+            else if (proj.point.distanceTo(other.b) < 0.45) bestPt = other.b.clone();
+            else bestPt = proj.point;
+          }
+        }
+        if (bestPt) {
+          seg[endKey] = bestPt;
+        }
+      }
+    }
+
+    // 2. Pairwise intersections & collinear/T-point splits across different polylines
+    const splitTs: number[][] = atomics.map(() => [0, 1]);
+    for (let i = 0; i < atomics.length; i++) {
+      for (let j = i + 1; j < atomics.length; j++) {
+        if (atomics[i].polyId === atomics[j].polyId) continue;
+        const hit = segmentIntersection2D(
+          atomics[i].a,
+          atomics[i].b,
+          atomics[j].a,
+          atomics[j].b,
+          1e-4,
+        );
+        if (hit) {
+          splitTs[i].push(hit.t);
+          splitTs[j].push(hit.u);
+        }
+      }
+    }
+
+    // Ensure any endpoint touching/landing inside another polyline's segment splits that segment
+    for (let i = 0; i < atomics.length; i++) {
+      const seg = atomics[i];
+      for (const pt of [seg.a, seg.b]) {
+        for (let j = 0; j < atomics.length; j++) {
+          if (atomics[j].polyId === seg.polyId) continue;
+          const proj = projectPointToSegment2D(pt, atomics[j].a, atomics[j].b);
+          if (proj.t > 0.02 && proj.t < 0.98 && proj.dist < 0.45) {
+            splitTs[j].push(proj.t);
+          }
+        }
+      }
+    }
+
+    interface GlobalPiece {
+      a: THREE.Vector2;
+      b: THREE.Vector2;
+      tier: RoadTier;
+      width: number;
+      sidewalk: number;
+      hasDash: boolean;
+      culDeSacA: boolean;
+      culDeSacB: boolean;
+      rbPortA: boolean;
+      rbPortB: boolean;
+    }
+
+    const pieces: GlobalPiece[] = [];
+    for (let i = 0; i < atomics.length; i++) {
+      const seg = atomics[i];
+      const ts = splitTs[i].sort((x, y) => x - y);
+      const uniq: number[] = [];
+      for (const t of ts) {
+        if (uniq.length === 0 || t - uniq[uniq.length - 1] > 1e-3) uniq.push(t);
+      }
+      for (let k = 0; k < uniq.length - 1; k++) {
+        const t0 = uniq[k];
+        const t1 = uniq[k + 1];
+        const p0 = new THREE.Vector2().lerpVectors(seg.a, seg.b, t0);
+        const p1 = new THREE.Vector2().lerpVectors(seg.a, seg.b, t1);
+        if (p0.distanceTo(p1) < 0.15) continue;
+        pieces.push({
+          a: p0,
+          b: p1,
+          tier: seg.tier,
+          width: seg.width,
+          sidewalk: seg.sidewalk,
+          hasDash: seg.hasDash,
+          culDeSacA: seg.culDeSacA && t0 < 0.01,
+          culDeSacB: seg.culDeSacB && t1 > 0.99,
+          rbPortA: seg.rbPortA && t0 < 0.01,
+          rbPortB: seg.rbPortB && t1 > 0.99,
+        });
+      }
+    }
+
+    // 3. Priority-ordered vertex welding (roundabout_port > arterial > avenue > local)
+    const tierRank = (tier: RoadTier): number =>
+      tier === 'arterial' ? 3 : tier === 'avenue' ? 2 : 1;
+    pieces.sort((x, y) => tierRank(y.tier) - tierRank(x.tier));
+
+    const WELD_TOL = 0.55;
+    const nodes = new Map<string, PlanarNode>();
+    const nodeList: PlanarNode[] = [];
+    let gNodeId = 1;
+
+    const findOrCreateGlobalNode = (
+      pt: THREE.Vector2,
+      isCulDeSac: boolean,
+      isRbPort: boolean,
+    ): PlanarNode => {
+      if (isRbPort) {
+        for (const n of nodeList) {
+          if (n.kind === 'roundabout_port' && n.pos.distanceTo(pt) < 0.45) return n;
+        }
+        const n: PlanarNode = {
+          id: `gn-${gNodeId++}`,
+          pos: pt.clone(),
+          kind: 'roundabout_port',
+          protectedEndpoint: true,
+        };
+        nodeList.push(n);
+        nodes.set(n.id, n);
+        return n;
+      }
+
+      let best: PlanarNode | null = null;
+      let bestD = WELD_TOL;
+      for (const n of nodeList) {
+        if (n.kind === 'roundabout_port') continue;
+        const d = n.pos.distanceTo(pt);
+        if (d < bestD) {
+          bestD = d;
+          best = n;
+        }
+      }
+      if (best) {
+        if (isCulDeSac && best.kind === 'internal') best.kind = 'culdesac';
+        return best;
+      }
+
+      const n: PlanarNode = {
+        id: `gn-${gNodeId++}`,
+        pos: pt.clone(),
+        kind: isCulDeSac ? 'culdesac' : 'internal',
+      };
+      nodeList.push(n);
+      nodes.set(n.id, n);
+      return n;
+    };
+
+    const edges = new Map<string, PlanarEdge>();
+    const pairToEdgeId = new Map<string, string>();
+    let gEdgeId = 1;
+
+    for (const pc of pieces) {
+      const nA = findOrCreateGlobalNode(pc.a, pc.culDeSacA, pc.rbPortA);
+      const nB = findOrCreateGlobalNode(pc.b, pc.culDeSacB, pc.rbPortB);
+      if (nA.id === nB.id) continue;
+      if (nA.pos.distanceTo(nB.pos) < 0.2) continue;
+
+      const pairKey = nA.id < nB.id ? `${nA.id}|${nB.id}` : `${nB.id}|${nA.id}`;
+      const existingId = pairToEdgeId.get(pairKey);
+      if (existingId) {
+        const ex = edges.get(existingId)!;
+        if (tierRank(pc.tier) > tierRank(ex.tier)) {
+          ex.tier = pc.tier;
+          ex.width = pc.width;
+          ex.sidewalk = pc.sidewalk;
+          ex.hasDash = pc.hasDash;
+        }
+        continue;
+      }
+
+      const edge: PlanarEdge = {
+        id: `ge-${gEdgeId++}`,
+        fromId: nA.id,
+        toId: nB.id,
+        points: [nA.pos.clone(), nB.pos.clone()],
+        tier: pc.tier,
+        width: pc.width,
+        sidewalk: pc.sidewalk,
+        hasDash: pc.hasDash,
+      };
+      edges.set(edge.id, edge);
+      pairToEdgeId.set(pairKey, edge.id);
+    }
+
+    // 4. Clean up node kinds (promote connected cul-de-sacs/ports to internal junctions)
+    const getIncMap = (): Map<string, string[]> => {
+      const inc = new Map<string, string[]>();
+      for (const id of nodes.keys()) inc.set(id, []);
+      for (const e of edges.values()) {
+        inc.get(e.fromId)?.push(e.id);
+        inc.get(e.toId)?.push(e.id);
+      }
+      return inc;
+    };
+
+    const initialInc = getIncMap();
+    for (const [nodeId, edgeIds] of initialInc) {
+      if (edgeIds.length === 0) {
+        nodes.delete(nodeId);
+        continue;
+      }
+      const n = nodes.get(nodeId);
+      if (n && edgeIds.length >= 2 && (n.kind === 'culdesac' || n.kind === 'roundabout_port')) {
+        n.kind = 'internal';
+      }
+    }
+
+    // 5. Merge gentle same-tier degree-2 chains so curves remain silky smooth
+    let merged = true;
+    while (merged) {
+      merged = false;
+      const inc = getIncMap();
+      for (const [nodeId, edgeIds] of inc) {
+        if (edgeIds.length !== 2) continue;
+        const node = nodes.get(nodeId);
+        if (!node || node.kind !== 'internal') continue;
+
+        const e1 = edges.get(edgeIds[0]);
+        const e2 = edges.get(edgeIds[1]);
+        if (!e1 || !e2 || e1.id === e2.id) continue;
+        if (e1.tier !== e2.tier || Math.abs(e1.width - e2.width) >= 0.05) continue;
+
+        const other1 = e1.fromId === nodeId ? e1.toId : e1.fromId;
+        const other2 = e2.fromId === nodeId ? e2.toId : e2.fromId;
+        if (other1 === other2) continue;
+
+        const pts1 = e1.fromId === nodeId ? [...e1.points].reverse() : [...e1.points];
+        const pts2 = e2.fromId === nodeId ? [...e2.points] : [...e2.points].reverse();
+        const d1 = pts1[pts1.length - 1].clone().sub(pts1[pts1.length - 2]).normalize();
+        const d2 = pts2[1].clone().sub(pts2[0]).normalize();
+        if (d1.dot(d2) < 0.85) continue;
+
+        e1.fromId = other1;
+        e1.toId = other2;
+        e1.points = [...pts1, ...pts2.slice(1)];
+        edges.delete(e2.id);
+        nodes.delete(nodeId);
+        merged = true;
+        break;
+      }
+    }
+
+    return {
+      nodes: Array.from(nodes.values()),
+      edges: Array.from(edges.values()),
+      roundabouts: this.roundabouts.map((rb) => ({
+        center: rb.center.clone(),
+        outerRadius: rb.outerRadius,
+        islandRadius: rb.islandRadius,
+      })),
+    };
+  }
+
+  private collectOnSegmentsNearPoint(pt: THREE.Vector2, maxDist = 0.65): RoadSnapSegmentRef[] {
+    const tmpP = new THREE.Vector3();
+    const tmpT = new THREE.Vector3();
+    const onSegments: RoadSnapSegmentRef[] = [];
+
+    for (const seg of this.segments) {
+      let closestIdx = 0;
+      let closestSq = Infinity;
+      for (let i = 0; i < seg.samples.length; i++) {
+        const dSq = seg.samples[i].point.distanceToSquared(pt);
+        if (dSq < closestSq) {
+          closestSq = dSq;
+          closestIdx = i;
+        }
+      }
+      if (closestSq > 1.8 * 1.8) continue;
+
+      let lo = seg.samples[Math.max(0, closestIdx - 1)].t;
+      let hi = seg.samples[Math.min(seg.samples.length - 1, closestIdx + 1)].t;
+      for (let iter = 0; iter < 5; iter++) {
+        const m1 = lo + (hi - lo) / 3;
+        const m2 = hi - (hi - lo) / 3;
+        seg.curve.getPointAt(m1, tmpP);
+        const d1 = (tmpP.x - pt.x) ** 2 + (tmpP.z - pt.y) ** 2;
+        seg.curve.getPointAt(m2, tmpP);
+        const d2 = (tmpP.x - pt.x) ** 2 + (tmpP.z - pt.y) ** 2;
+        if (d1 < d2) hi = m2;
+        else lo = m1;
+      }
+      const tBest = (lo + hi) * 0.5;
+      seg.curve.getPointAt(tBest, tmpP);
+      if (Math.hypot(tmpP.x - pt.x, tmpP.z - pt.y) > maxDist) continue;
+
+      seg.curve.getTangentAt(tBest, tmpT);
+      tmpT.y = 0;
+      if (tmpT.lengthSq() < 1e-6) tmpT.set(1, 0, 0);
+      else tmpT.normalize();
+
+      onSegments.push({
+        segmentId: seg.id,
+        t: tBest,
+        tangent: new THREE.Vector2(tmpT.x, tmpT.z),
+      });
+    }
+
+    return onSegments;
+  }
+
+  private rebuildSnapNodesFromNetwork(network: PlanarRoadNetwork): void {
+    this.snapNodes.length = 0;
+
+    const degreeMap = new Map<string, number>();
+    for (const n of network.nodes) degreeMap.set(n.id, 0);
+    for (const e of network.edges) {
+      degreeMap.set(e.fromId, (degreeMap.get(e.fromId) ?? 0) + 1);
+      degreeMap.set(e.toId, (degreeMap.get(e.toId) ?? 0) + 1);
+    }
+
+    for (const node of network.nodes) {
+      if (node.kind === 'roundabout_port') continue;
+      const deg = degreeMap.get(node.id) ?? 0;
+      if (deg === 0) continue;
+
+      const onSegments = this.collectOnSegmentsNearPoint(node.pos, 0.65);
+      if (onSegments.length === 0) continue;
+
+      const kind: RoadSnapNode['kind'] =
+        deg >= 3 ? 'junction' : deg === 2 ? 'corner' : 'endpoint';
+      this.snapNodes.push({
+        id: `sn-${this.nextId++}`,
+        districtId: null,
+        pos: node.pos.clone(),
+        kind,
+        onSegments,
+      });
+    }
+
+    // Register roundabout centers as snappable junction nodes
+    for (const rb of this.roundabouts) {
+      if (this.snapNodes.some((sn) => sn.pos.distanceTo(rb.center) <= 0.65)) continue;
+      const onSegments = this.collectOnSegmentsNearPoint(rb.center, 0.65);
+      this.snapNodes.push({
+        id: `sn-${this.nextId++}`,
+        districtId: null,
+        pos: rb.center.clone(),
+        kind: 'junction',
+        onSegments,
+      });
+    }
   }
 
   /**
@@ -634,10 +950,10 @@ export class RoadGraph {
       const onSegments = Array.from(merged.values());
       const primary = onSegments[0] ?? node.onSegments[0];
       return {
-        segmentId: primary.segmentId,
-        t: primary.t,
+        segmentId: primary?.segmentId ?? '',
+        t: primary?.t ?? 0,
         point: node.pos.clone(),
-        tangent: primary.tangent.clone(),
+        tangent: primary ? primary.tangent.clone() : new THREE.Vector2(1, 0),
         isNode: true,
         nodeId: node.id,
         onSegments,
@@ -971,17 +1287,11 @@ export class RoadGraph {
   }
 
   public removeDistrict(districtId: string): void {
-    const group = this.districtGroups.get(districtId);
-    if (group) {
-      group.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
-          obj.geometry.dispose();
-        }
-      });
-      this.root.remove(group);
-      this.districtGroups.delete(districtId);
+    for (let i = this.storedPolylines.length - 1; i >= 0; i--) {
+      if (this.storedPolylines[i].districtId === districtId) {
+        this.storedPolylines.splice(i, 1);
+      }
     }
-
     for (let i = this.segments.length - 1; i >= 0; i--) {
       if (this.segments[i].districtId === districtId) {
         this.segments.splice(i, 1);
@@ -992,16 +1302,12 @@ export class RoadGraph {
         this.roundabouts.splice(i, 1);
       }
     }
-    for (let i = this.snapNodes.length - 1; i >= 0; i--) {
-      if (this.snapNodes[i].districtId === districtId) {
-        this.snapNodes.splice(i, 1);
-      }
-    }
     for (let i = this.externalJunctions.length - 1; i >= 0; i--) {
       if (this.externalJunctions[i].districtId === districtId) {
         this.externalJunctions.splice(i, 1);
       }
     }
+    this.rebuildGlobalMeshes();
   }
 
   /**

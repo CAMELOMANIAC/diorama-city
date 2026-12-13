@@ -333,7 +333,7 @@ function buildOuterAvenuePolylines(
 
     const mid = a.clone().lerp(b, 0.5);
     if (roadGraph.getMinDistanceToAnyRoad(mid) < AVENUE_NEARBY_ROAD_CLEARANCE) continue;
-    if (isNearExistingRoundabout(mid, roadGraph, 2.5)) continue;
+    if (isNearExistingRoundabout(mid, roadGraph, 0.8)) continue;
 
     edgeEligible[i] = true;
   }
@@ -612,9 +612,23 @@ function clipAtomicSegmentToBuildable(
   if (segDir.lengthSq() > 1e-6) segDir.normalize();
   else segDir.set(1, 0);
 
+  // Allow radial approaches into existing roundabouts (so avenues/streets can connect into the ring)
+  const radialExistingRb = new Set<number>();
+  for (let ri = 0; ri < roadGraph.roundabouts.length; ri++) {
+    const rb = roadGraph.roundabouts[ri];
+    const rel = rb.center.clone().sub(a);
+    const perpDist = Math.abs(rel.x * segDir.y - rel.y * segDir.x);
+    const segDist = distToSegment2D(rb.center, a, b);
+    if (perpDist <= rb.islandRadius + 1.15 && segDist <= rb.totalRadius + 2.5) {
+      radialExistingRb.add(ri);
+    }
+  }
+
   const isPointBuildable = (p: THREE.Vector2): boolean => {
-    for (const rb of roadGraph.roundabouts) {
-      if (p.distanceTo(rb.center) < rb.totalRadius + 1.35) return false;
+    for (let ri = 0; ri < roadGraph.roundabouts.length; ri++) {
+      const rb = roadGraph.roundabouts[ri];
+      const limit = radialExistingRb.has(ri) ? rb.outerRadius - 0.18 : rb.totalRadius + 1.35;
+      if (p.distanceTo(rb.center) < limit) return false;
     }
     for (const rb of ownRoundabouts) {
       if (p.distanceTo(rb.center) < rb.outerRadius - 0.18) return false;
@@ -928,6 +942,52 @@ function findExternalRoadRayHit(
   dirOut: THREE.Vector2,
   roadGraph: RoadGraph,
 ): { attach: ExternalRoadAttach; reachDist: number; perpScore: number } | null {
+  // 0. Check direct snap onto an existing road snapNode (L-corner, junction, or endpoint)
+  for (const sn of roadGraph.snapNodes) {
+    if (tipPos.distanceTo(sn.pos) > 0.65) continue;
+    if (isNearExistingRoundabout(sn.pos, roadGraph, 2.2)) continue;
+
+    let bestRefSeg: RoadSegment | null = null;
+    let bestRefT = 0;
+    let bestEval: ReturnType<RoadGraph['evaluateRoadEdgePoint']> | null = null;
+    let bestSide: 1 | -1 = 1;
+    let bestPerp = -1;
+
+    for (const ref of sn.onSegments) {
+      const seg = roadGraph.getSegmentById(ref.segmentId);
+      if (!seg) continue;
+      const evalPlus = roadGraph.evaluateRoadEdgePoint(seg, ref.t, 1);
+      const side: 1 | -1 = evalPlus.outwardNormal.dot(dirOut) <= 0 ? 1 : -1;
+      const evalPt = roadGraph.evaluateRoadEdgePoint(seg, ref.t, side);
+      const perp = -dirOut.dot(evalPt.outwardNormal);
+      if (perp > bestPerp) {
+        bestPerp = perp;
+        bestRefSeg = seg;
+        bestRefT = ref.t;
+        bestEval = evalPt;
+        bestSide = side;
+      }
+    }
+
+    if (bestRefSeg && bestEval && (bestPerp >= 0.42 || sn.kind === 'endpoint')) {
+      return {
+        attach: {
+          segmentId: bestRefSeg.id,
+          t: bestRefT,
+          side: bestSide,
+          centerPoint: sn.pos.clone(),
+          edgePoint: bestEval.edgePoint.clone(),
+          tangent: bestEval.tangent.clone(),
+          outwardNormal: bestEval.outwardNormal.clone(),
+          parentWidth: bestRefSeg.width,
+          parentSidewalk: bestRefSeg.sidewalkMargin,
+        },
+        reachDist: sn.pos.distanceTo(tipPos),
+        perpScore: Math.max(bestPerp, 0.8),
+      };
+    }
+  }
+
   const rayStart = tipPos.clone().addScaledVector(dirOut, -0.8);
   const rayEnd = tipPos.clone().addScaledVector(dirOut, 4.6);
 
@@ -980,13 +1040,40 @@ function findExternalRoadRayHit(
   };
 }
 
+function collectExistingRoundaboutEntryAngles(roadGraph: RoadGraph): number[][] {
+  return roadGraph.roundabouts.map((rb) => {
+    const angles: number[] = [];
+    for (const seg of roadGraph.segments) {
+      for (let i = 0; i < seg.samples.length - 1; i++) {
+        const pA = seg.samples[i].point;
+        const pB = seg.samples[i + 1].point;
+        const dA = pA.distanceTo(rb.center);
+        const dB = pB.distanceTo(rb.center);
+        if (
+          (dA <= rb.outerRadius && dB >= rb.outerRadius) ||
+          (dB <= rb.outerRadius && dA >= rb.outerRadius)
+        ) {
+          const mid = pA.clone().lerp(pB, 0.5);
+          const ang = Math.atan2(mid.y - rb.center.y, mid.x - rb.center.x);
+          if (!angles.some((a) => Math.abs(Math.atan2(Math.sin(a - ang), Math.cos(a - ang))) < 0.25)) {
+            angles.push(ang);
+          }
+        }
+      }
+    }
+    return angles;
+  });
+}
+
 function selectExternalAttachments(
   nodes: Map<string, PlanarNode>,
   edges: Map<string, PlanarEdge>,
   roadGraph: RoadGraph,
-): void {
+): Set<string> {
   const inc = getIncidentEdgeIds(nodes, edges);
   const candidates: AttachCandidate[] = [];
+  const existingRoundaboutPortIds = new Set<string>();
+  const rbUsedAngles = collectExistingRoundaboutEntryAngles(roadGraph);
 
   for (const [nodeId, edgeIds] of inc) {
     if (edgeIds.length !== 1) continue;
@@ -1002,6 +1089,42 @@ function selectExternalAttachments(
     const dirOut = node.pos.clone().sub(otherPt);
     if (dirOut.lengthSq() < 1e-6) continue;
     dirOut.normalize();
+
+    // Check radial attachment directly onto an existing roundabout outer asphalt ring
+    let attachedToRoundabout = false;
+    for (let ri = 0; ri < roadGraph.roundabouts.length; ri++) {
+      const rb = roadGraph.roundabouts[ri];
+      const d = node.pos.distanceTo(rb.center);
+      if (d < rb.outerRadius - 0.6 || d > rb.totalRadius + 3.0) continue;
+
+      const toCenter = rb.center.clone().sub(node.pos).normalize();
+      if (dirOut.dot(toCenter) < 0.72) continue;
+
+      const rel = rb.center.clone().sub(node.pos);
+      const proj = rel.dot(dirOut);
+      const perpSq = Math.max(0, rel.lengthSq() - proj * proj);
+      const portR = rb.outerRadius - 0.15;
+      if (perpSq >= portR * portR) continue;
+
+      const tHit = proj - Math.sqrt(portR * portR - perpSq);
+      const portPos = node.pos.clone().addScaledVector(dirOut, tHit);
+      const entryAng = Math.atan2(portPos.y - rb.center.y, portPos.x - rb.center.x);
+      const tooCrowded = rbUsedAngles[ri].some(
+        (a) => Math.abs(Math.atan2(Math.sin(a - entryAng), Math.cos(a - entryAng))) < 0.48,
+      );
+      if (tooCrowded) continue;
+
+      rbUsedAngles[ri].push(entryAng);
+      node.kind = 'roundabout_port';
+      node.protectedEndpoint = true;
+      node.pos.copy(portPos);
+      if (isFromEnd) edge.points[0].copy(portPos);
+      else edge.points[edge.points.length - 1].copy(portPos);
+      existingRoundaboutPortIds.add(node.id);
+      attachedToRoundabout = true;
+      break;
+    }
+    if (attachedToRoundabout) continue;
 
     const hit = findExternalRoadRayHit(node.pos, dirOut, roadGraph);
     if (!hit) continue;
@@ -1072,6 +1195,8 @@ function selectExternalAttachments(
       edge.points[edge.points.length - 1].copy(cand.attach.centerPoint);
     }
   }
+
+  return existingRoundaboutPortIds;
 }
 
 function pruneDanglingStubs(
@@ -1106,8 +1231,11 @@ function ensureAtLeastOneEntrance(
   boundary: THREE.Vector2[],
   sharedRoadEdges: SharedRoadEdge[],
   roadGraph: RoadGraph,
+  existingRoundaboutPortIds: Set<string>,
 ): void {
-  const hasAttach = Array.from(nodes.values()).some((n) => n.kind === 'external_attach');
+  const hasAttach =
+    existingRoundaboutPortIds.size > 0 ||
+    Array.from(nodes.values()).some((n) => n.kind === 'external_attach');
   if (hasAttach || sharedRoadEdges.length === 0) return;
 
   let bestAttach: ExternalRoadAttach | null = null;
@@ -1292,9 +1420,10 @@ function ensureAtLeastOneEntrance(
 function cleanupDisconnectedIslands(
   nodes: Map<string, PlanarNode>,
   edges: Map<string, PlanarEdge>,
+  existingRoundaboutPortIds: Set<string>,
 ): void {
   const attachIds = Array.from(nodes.values())
-    .filter((n) => n.kind === 'external_attach')
+    .filter((n) => n.kind === 'external_attach' || existingRoundaboutPortIds.has(n.id))
     .map((n) => n.id);
   if (attachIds.length === 0) return;
 
@@ -1531,16 +1660,18 @@ export function planDistrictRoads(
     }
   }
 
-  selectExternalAttachments(nodes, edges, roadGraph);
+  const existingRbPortIds = selectExternalAttachments(nodes, edges, roadGraph);
   pruneDanglingStubs(nodes, edges);
-  ensureAtLeastOneEntrance(nodes, edges, boundary, sharedRoadEdges, roadGraph);
-  cleanupDisconnectedIslands(nodes, edges);
+  ensureAtLeastOneEntrance(nodes, edges, boundary, sharedRoadEdges, roadGraph, existingRbPortIds);
+  cleanupDisconnectedIslands(nodes, edges, existingRbPortIds);
   mergeCollinearChains(nodes, edges);
 
   const finalNodes = Array.from(nodes.values());
   const finalEdges = Array.from(edges.values());
 
-  const entranceCount = finalNodes.filter((n) => n.kind === 'external_attach').length;
+  const entranceCount =
+    finalNodes.filter((n) => n.kind === 'external_attach').length +
+    finalNodes.filter((n) => existingRbPortIds.has(n.id)).length;
   const localRoadCount = finalEdges.filter((e) => e.tier === 'local').length;
   const outerAvenueCount = avenueResult.polylines.length;
 

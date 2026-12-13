@@ -116,43 +116,67 @@ export function polylineSelfIntersects(points: THREE.Vector2[], closed: boolean)
   return false;
 }
 
-export function polygonsOverlap(polyA: THREE.Vector2[], polyB: THREE.Vector2[]): boolean {
+export function polygonsOverlap(
+  polyA: THREE.Vector2[],
+  polyB: THREE.Vector2[],
+  overlapTol = 0.22,
+): boolean {
   if (polyA.length < 3 || polyB.length < 3) return false;
 
-  // 1. Check edge crossings
+  const mid = new THREE.Vector2();
+
+  // 1. Check whether any edge of polyA penetrates strictly inside polyB (> overlapTol)
   for (let i = 0; i < polyA.length; i++) {
     const a1 = polyA[i];
     const a2 = polyA[(i + 1) % polyA.length];
-    for (let j = 0; j < polyB.length; j++) {
-      const b1 = polyB[j];
-      const b2 = polyB[(j + 1) % polyB.length];
-      if (segmentsProperlyIntersect(a1, a2, b1, b2, 1e-3)) {
+    if (isPointStrictlyInsidePolygon(a1, polyB, overlapTol)) return true;
+    mid.lerpVectors(a1, a2, 0.5);
+    if (isPointStrictlyInsidePolygon(mid, polyB, overlapTol)) return true;
+
+    const clipped = clipSegmentToPolygon(a1, a2, polyB);
+    for (const [p0, p1] of clipped) {
+      mid.lerpVectors(p0, p1, 0.5);
+      if (
+        isPointStrictlyInsidePolygon(mid, polyB, overlapTol) ||
+        isPointStrictlyInsidePolygon(p0, polyB, overlapTol) ||
+        isPointStrictlyInsidePolygon(p1, polyB, overlapTol)
+      ) {
         return true;
       }
     }
   }
 
-  // 2. Check if any edge midpoint of one polygon cuts strictly inside the other
-  const mid = new THREE.Vector2();
-  for (let i = 0; i < polyA.length; i++) {
-    mid.lerpVectors(polyA[i], polyA[(i + 1) % polyA.length], 0.5);
-    if (isPointStrictlyInsidePolygon(mid, polyB, 0.12)) return true;
-  }
+  // 2. Symmetrically check whether any edge of polyB penetrates strictly inside polyA (> overlapTol)
   for (let i = 0; i < polyB.length; i++) {
-    mid.lerpVectors(polyB[i], polyB[(i + 1) % polyB.length], 0.5);
-    if (isPointStrictlyInsidePolygon(mid, polyA, 0.12)) return true;
+    const b1 = polyB[i];
+    const b2 = polyB[(i + 1) % polyB.length];
+    if (isPointStrictlyInsidePolygon(b1, polyA, overlapTol)) return true;
+    mid.lerpVectors(b1, b2, 0.5);
+    if (isPointStrictlyInsidePolygon(mid, polyA, overlapTol)) return true;
+
+    const clipped = clipSegmentToPolygon(b1, b2, polyA);
+    for (const [p0, p1] of clipped) {
+      mid.lerpVectors(p0, p1, 0.5);
+      if (
+        isPointStrictlyInsidePolygon(mid, polyA, overlapTol) ||
+        isPointStrictlyInsidePolygon(p0, polyA, overlapTol) ||
+        isPointStrictlyInsidePolygon(p1, polyA, overlapTol)
+      ) {
+        return true;
+      }
+    }
   }
 
-  // 3. Check interior containment using centroids (strictly inside, ignoring shared edges)
+  // 3. Check centroids for containment cases
   const centerA = new THREE.Vector2();
   for (const p of polyA) centerA.add(p);
   centerA.divideScalar(polyA.length);
-  if (isPointStrictlyInsidePolygon(centerA, polyB, 0.12)) return true;
+  if (isPointStrictlyInsidePolygon(centerA, polyB, overlapTol)) return true;
 
   const centerB = new THREE.Vector2();
   for (const p of polyB) centerB.add(p);
   centerB.divideScalar(polyB.length);
-  if (isPointStrictlyInsidePolygon(centerB, polyA, 0.12)) return true;
+  if (isPointStrictlyInsidePolygon(centerB, polyA, overlapTol)) return true;
 
   return false;
 }
